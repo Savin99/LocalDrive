@@ -206,7 +206,9 @@ enum FileProposalBuilder {
             return (.renameFile(file: ref, newName: try baseName(raw, keeping: ref.name)), nil)
 
         case "create_folder":
-            guard let raw = string(body, "name") ?? string(body, "folder_name") else { throw FileProposalError.emptyName }
+            guard let raw = string(body, "name") ?? string(body, "new_folder_name") ?? string(body, "folder_name") else {
+                throw FileProposalError.emptyName
+            }
             return (.createFolder(name: try folderName(raw)), parent?.id)
 
         default:

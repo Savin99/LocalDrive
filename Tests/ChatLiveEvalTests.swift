@@ -312,8 +312,9 @@ final class ChatLiveEvalTests: XCTestCase {
                 outcome.answer = String(answer.visible.replacingOccurrences(of: "\n", with: " ").prefix(160))
                 outcome.notice = last.notice
                 outcome.steps = last.steps.map(\.text)
-                outcome.hasSource = !(last.genui?.sources.isEmpty ?? true) || !answer.shown.isEmpty
-                outcome.sources = last.genui?.sources ?? []
+                let combinedSources = Array(Set(last.sources + (last.genui?.sources ?? []))).sorted()
+                outcome.hasSource = !combinedSources.isEmpty || !answer.shown.isEmpty
+                outcome.sources = combinedSources
                 outcome.followups = last.genui?.followups ?? []
                 if !outcome.passed, let item = session.cloudEngine?.history.last(where: { $0["type"]?.string == "message" }) {
                     outcome.raw = String((item["content"]?.array?.compactMap { $0["text"]?.string }.joined() ?? "").prefix(400))
@@ -345,7 +346,7 @@ final class ChatLiveEvalTests: XCTestCase {
         var visible = [message.text, message.genui?.text ?? ""]
         for card in answer.cards {
             switch card {
-            case .fields(let id, let keys): answer.shown.append((id, keys))
+            case .fields(let id, let keys): answer.shown.append((id, keys.isEmpty ? FieldKey.order : keys))
             case .document(let id), .expiry(let id), .snippet(let id, _): answer.shown.append((id, []))
             case .fileList(let ids): ids.forEach { answer.shown.append(($0, [])) }
             case .fact(let id, _):

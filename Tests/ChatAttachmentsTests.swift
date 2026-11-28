@@ -230,6 +230,13 @@ final class ChatAttachmentsTests: XCTestCase {
         XCTAssertEqual(folderName, "-Счета-2026")
     }
 
+    func testCreateFolderAcceptsNewFolderName() throws {
+        let proposal = try FileProposalBuilder.make(from: json("""
+            {"actions": [{"action": "create_folder", "new_folder_name": "Квартира"}]}
+            """), store: store, inbox: inbox)
+        XCTAssertEqual(proposal.actions, [.createFolder(name: "Квартира")])
+    }
+
     // MARK: - Выполнение
 
     func testExecutorSavesIntoExistingAndNewFolders() async throws {

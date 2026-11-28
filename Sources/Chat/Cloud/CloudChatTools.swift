@@ -908,13 +908,13 @@ enum CloudChatPrompt {
                             "properties": [
                                 "action": ["type": "string", "enum": ["save_attachment", "move_files", "rename_file", "create_folder"]],
                                 "attachment_id": ["type": "string"],
-                                "folder_id": ["type": "string"],
-                                "new_folder_name": ["type": "string"],
+                                "folder_id": ["type": "string", "description": "id существующей папки назначения"],
+                                "new_folder_name": ["type": "string", "description": "Имя новой папки для create_folder, move_files или save_attachment"],
                                 "parent_folder_id": [
                                     "type": "string",
                                     "description": "Для create_folder и new_folder_name: id родительской папки; без него — на верхнем уровне",
                                 ],
-                                "name": ["type": "string"],
+                                "name": ["type": "string", "description": "Новое имя файла для save_attachment или имя папки для create_folder"],
                                 "new_name": ["type": "string"],
                                 "file": [
                                     "type": "object",
