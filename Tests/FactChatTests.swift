@@ -182,6 +182,157 @@ final class FactChatTests: XCTestCase {
         guard case .factProposal = answer.cards.first?.content else { return XCTFail("не черновик: \(answer.text)") }
     }
 
+    // MARK: - Облако: оформление карточки агентом
+
+    /// Агент может задать подпись, цвет палитры, вид и значки; в строгой
+    /// схеме OpenAI необязательный список — ["string", "null"] с тем же enum
+    /// (Structured Outputs, «All fields must be required»)
+    func testProposeSchemaOffersDesignAsStrictEnums() throws {
+        let propose = try XCTUnwrap(CloudChatFactTools.tools.first { $0["name"]?.string == "propose_fact_card" })
+        let properties = try XCTUnwrap(propose["parameters"]?["properties"]?.object)
+        XCTAssertEqual(Set(properties.keys), ["id", "title", "subtitle", "symbol", "color", "style", "items"])
+        XCTAssertEqual(properties["color"]?["enum"]?.array?.compactMap(\.string), Theme.palette.map(\.name))
+        XCTAssertEqual(properties["style"]?["enum"]?.array?.compactMap(\.string), ["auto", "minimal", "hero", "compact", "note"])
+        XCTAssertEqual(Set(properties["items"]?["items"]?["properties"]?.object?.keys.map { $0 } ?? []), ["kind", "label", "value", "symbol"])
+
+        let strict = try XCTUnwrap(OpenAIChatDialect.tools.array?.first { $0["name"]?.string == "propose_fact_card" }?["parameters"])
+        XCTAssertEqual(strict["additionalProperties"]?.bool, false)
+        XCTAssertEqual(Set(strict["required"]?.array?.compactMap(\.string) ?? []), Set(properties.keys))
+        XCTAssertEqual(strict["properties"]?["title"]?["type"], "string", "обязательное — без null")
+        XCTAssertEqual(strict["properties"]?["color"]?["type"], ["string", "null"])
+        XCTAssertEqual(strict["properties"]?["color"]?["enum"], properties["color"]?["enum"])
+        XCTAssertEqual(strict["properties"]?["style"]?["type"], ["string", "null"])
+        XCTAssertEqual(strict["properties"]?["subtitle"]?["type"], ["string", "null"])
+
+        let find = try XCTUnwrap(OpenAIChatDialect.tools.array?.first { $0["name"]?.string == "find_fact_cards" }?["parameters"])
+        XCTAssertEqual(find["properties"]?["offset"]?["type"], ["integer", "null"])
+    }
+
+    func testDraftTakesSubtitleColorStyleAndSymbols() throws {
+        let arguments: CloudJSON = [
+            "title": "Машина", "subtitle": " Kia Rio, белая ", "symbol": "car.fill", "color": "orange", "style": "hero",
+            "items": [
+                ["kind": "text", "label": "Госномер", "value": "А123ВС 777", "symbol": "car.side.fill"],
+                ["kind": "date", "label": "ОСАГО до", "value": "14 марта 2027", "symbol": .null],
+            ],
+        ]
+        let card = try XCTUnwrap(CloudChatFactTools.draft(from: arguments, facts: facts))
+        XCTAssertEqual(card.subtitle, "Kia Rio, белая")
+        XCTAssertEqual(card.symbol, "car.fill")
+        XCTAssertEqual(card.color, "orange")
+        XCTAssertEqual(card.style, .hero)
+        XCTAssertEqual(card.items.map(\.symbol), ["car.side.fill", nil])
+    }
+
+    /// Цвет не из палитры, выдуманные вид и значок, null строгой схемы —
+    /// черновик не ломают: цвет по теме, «Авто», значок по полям
+    func testDraftReplacesUnknownDesignWithThemeDefaults() throws {
+        let items: CloudJSON = [["kind": "wifi", "label": "Wi-Fi", "value": "dacha-2024"]]
+        let invented: CloudJSON = ["title": "Дача", "subtitle": "  ", "symbol": "no.such.symbol", "color": "neon", "style": "glass", "items": items]
+        let nulls: CloudJSON = ["title": "Дача", "subtitle": .null, "symbol": .null, "color": .null, "style": .null, "items": items]
+        for arguments in [invented, nulls] {
+            let card = try XCTUnwrap(CloudChatFactTools.draft(from: arguments, facts: facts))
+            XCTAssertNil(card.subtitle)
+            XCTAssertEqual(card.color, "green", "«Дача» — зелёная, а не индиго")
+            XCTAssertEqual(card.style, .auto)
+            XCTAssertEqual(card.symbol, "wifi")
+        }
+    }
+
+    /// Правка, которая не прислала оформление (null), его не теряет; то, что
+    /// прислала, — заменяет
+    func testEditKeepsDesignThatWasNotSent() throws {
+        let card = FactCard(title: "Дом Камилы", subtitle: "Подруга", symbol: "house.fill", color: "pink", style: .compact, items: [
+            FactItem(kind: .code, label: "Домофон", value: "45К"),
+        ])
+        facts.add(card)
+        let id = CloudJSON.string(CloudChatFactTools.encodeID(card.id))
+        let items: CloudJSON = [["kind": "code", "label": "Домофон", "value": "99"], ["kind": "number", "label": "Этаж", "value": "3"]]
+
+        let edit: CloudJSON = ["id": id, "title": "Дом Камилы", "subtitle": .null, "symbol": .null, "color": .null, "style": .null, "items": items]
+        let kept = try XCTUnwrap(CloudChatFactTools.draft(from: edit, facts: facts))
+        XCTAssertEqual(kept.id, card.id)
+        XCTAssertEqual(kept.subtitle, "Подруга")
+        XCTAssertEqual(kept.symbol, "house.fill", "значок не подменяется подбором по полям")
+        XCTAssertEqual(kept.color, "pink")
+        XCTAssertEqual(kept.style, .compact)
+        XCTAssertEqual(kept.items.map(\.value), ["99", "3"])
+
+        let restyle: CloudJSON = ["id": id, "title": "Дом Камилы", "subtitle": "Москва, Тверская 5", "symbol": "building.2.fill",
+                                  "color": "teal", "style": "hero", "items": items]
+        let changed = try XCTUnwrap(CloudChatFactTools.draft(from: restyle, facts: facts))
+        XCTAssertEqual(changed.subtitle, "Москва, Тверская 5")
+        XCTAssertEqual(changed.symbol, "building.2.fill")
+        XCTAssertEqual(changed.color, "teal")
+        XCTAssertEqual(changed.style, .hero)
+    }
+
+    func testProposeToolShowsStyledDraftWithoutSaving() throws {
+        var cards: [ChatCard] = []
+        let result = CloudChatFactTools.run("propose_fact_card", arguments: [
+            "title": "Памятка для няни", "style": "note", "color": "purple",
+            "items": [["kind": "note", "label": "Заметка", "value": "Аллергия на орехи"]],
+        ], facts: facts, cards: &cards)
+        XCTAssertNotNil(result["proposed"]?.string)
+        guard case .factProposal(let draft) = cards.first else { return XCTFail("нет черновика: \(result)") }
+        XCTAssertEqual(draft.style, .note)
+        XCTAssertEqual(draft.color, "purple")
+        XCTAssertTrue(facts.cards.isEmpty, "черновик сохранился без «Сохранить»")
+    }
+
+    // MARK: - Облако: поиск и опись с честным покрытием
+
+    private func addNumberedCards(_ count: Int, from start: Int = 0) {
+        for index in start..<(start + count) {
+            let date = Date(timeIntervalSince1970: Double(1_000 + index))
+            facts.add(FactCard(title: "Карточка \(index)", subtitle: index == 0 ? "Первая" : nil, symbol: "house.fill",
+                               color: "teal", style: .hero, items: [FactItem(kind: .code, label: "Код", value: "\(index)")],
+                               createdAt: date, updatedAt: date))
+        }
+    }
+
+    func testFindFactCardsPagesWithHonestCoverage() throws {
+        addNumberedCards(25)
+        var cards: [ChatCard] = []
+
+        let first = CloudChatFactTools.run("find_fact_cards", arguments: ["query": "", "offset": .null], facts: facts, cards: &cards)
+        XCTAssertEqual(first["total"]?.int, 25)
+        XCTAssertEqual(first["shown"]?.int, 20)
+        XCTAssertEqual(first["has_more"]?.bool, true)
+        XCTAssertEqual(first["next_offset"]?.int, 20)
+        XCTAssertEqual(first["cards"]?.array?.count, 20)
+        // Карточка описана вместе с оформлением: правка не потеряет его
+        let newest = try XCTUnwrap(first["cards"]?.array?.first)
+        XCTAssertEqual(newest["title"]?.string, "Карточка 24")
+        XCTAssertEqual(newest["color"]?.string, "teal")
+        XCTAssertEqual(newest["style"]?.string, "hero")
+        XCTAssertEqual(newest["symbol"]?.string, "house.fill")
+        XCTAssertNil(newest["subtitle"], "без подписи — без ключа")
+
+        let second = CloudChatFactTools.run("find_fact_cards", arguments: ["query": "", "offset": 20], facts: facts, cards: &cards)
+        XCTAssertEqual(second["shown"]?.int, 5)
+        XCTAssertEqual(second["has_more"]?.bool, false)
+        XCTAssertNil(second["next_offset"])
+        XCTAssertEqual(second["cards"]?.array?.last?["subtitle"]?.string, "Первая")
+
+        let beyond = CloudChatFactTools.run("find_fact_cards", arguments: ["query": "", "offset": 500], facts: facts, cards: &cards)
+        XCTAssertEqual(beyond["shown"]?.int, 0)
+        XCTAssertEqual(beyond["has_more"]?.bool, false)
+        XCTAssertTrue(cards.isEmpty, "поиск ничего не показывает сам")
+    }
+
+    func testIndexReportsCardsBeyondHundred() {
+        addNumberedCards(100)
+        let full = CloudChatFactTools.index(facts).components(separatedBy: "\n")
+        XCTAssertEqual(full.count, 100, "ровно сотня — без строки покрытия")
+
+        addNumberedCards(5, from: 100)
+        let lines = CloudChatFactTools.index(facts).components(separatedBy: "\n")
+        XCTAssertEqual(lines.count, 101)
+        XCTAssertEqual(lines.last, "… и ещё 5 карточек (используй find_fact_cards)")
+        XCTAssertTrue(lines[0].hasSuffix("· Карточка 104 · Код"), lines[0])
+    }
+
     func testRememberInChatProposesCardAndSaves() async throws {
         let session = ChatSession(search: search)
         session.useFacts(facts)

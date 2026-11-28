@@ -1,9 +1,10 @@
 import UIKit
 
-// Значки карточек и полей. Агент может выбрать значок сам; если не выбрал или
-// выбрал несуществующий — значок подбирается по подписи («Домофон» → звонок),
-// затем по виду поля. Все имена здесь проверены тестом на iOS 26:
-// `UIImage(systemName:)` их находит
+// Значки и цвета карточек и полей. Агент может выбрать значок сам; если не
+// выбрал или выбрал несуществующий — значок подбирается по подписи
+// («Домофон» → звонок), затем по виду поля. Цвет, который не выбрали, —
+// по теме карточки (`suggestedColor`). Все имена значков здесь проверены
+// тестом на iOS 26: `UIImage(systemName:)` их находит
 enum FactSymbols {
     /// Значок поля: выбранный → по подписи → по виду
     static func symbol(for item: FactItem) -> String {
@@ -14,6 +15,18 @@ enum FactSymbols {
     /// Значок без выбора агента: по подписи, иначе по виду
     static func defaultSymbol(kind: FactItem.Kind, label: String) -> String {
         labelSymbol(label) ?? kindSymbol(kind)
+    }
+
+    /// Значок у подписи поля в карточке: выбранный или по подписи, а по виду —
+    /// только если он что-то говорит. «≡» у текста, «#» у числа и листок у
+    /// заметки одинаковы у всех полей — в карточке их нет
+    static func labelGlyph(for item: FactItem) -> String? {
+        if let chosen = item.symbol, isAvailable(chosen) { return chosen }
+        if let byLabel = labelSymbol(item.label) { return byLabel }
+        switch item.kind {
+        case .text, .number, .note: return nil
+        default: return kindSymbol(item.kind)
+        }
     }
 
     /// Значок карточки: выбранный, если такой есть в системе
@@ -87,15 +100,22 @@ enum FactSymbols {
         .init(keywords: ["питомец", "собака", "кошка"], symbol: "pawprint.fill"),
         .init(keywords: ["заметка", "примечание", "комментарий"], symbol: "note.text"),
         .init(keywords: ["код", "шифр", "комбинация"], symbol: "number.square.fill"),
+        // Ниже — реже встречающиеся подписи: они не перебивают правила выше
+        .init(keywords: ["осаго", "каско", "страховка", "полис"], symbol: "checkmark.shield.fill"),
+        .init(keywords: ["логин", "login", "аккаунт", "учетная"], symbol: "person.crop.circle"),
+        .init(keywords: ["пропуск", "бейдж"], symbol: "person.text.rectangle"),
+        // Не «свет»: длинные ключи сравниваются началом слова, и «Светлана» стала бы молнией
+        .init(keywords: ["счетчик", "электричество", "электросчетчик"], symbol: "bolt.fill"),
     ]
 
-    /// Значок справа в строке: что сделает касание
+    /// Значок справа в строке: что сделает касание. Контурные и без
+    /// подложки — строка не должна выглядеть кнопкой настроек
     static func actionGlyph(for action: FactItemAction) -> String {
         switch action {
-        case .openMaps: "mappin"
+        case .openMaps: "map"
         case .openLink: "arrow.up.right"
-        case .call: "phone.fill"
-        case .mail: "envelope.fill"
+        case .call: "phone"
+        case .mail: "envelope"
         case .copy: "doc.on.doc"
         }
     }
@@ -109,7 +129,8 @@ enum FactSymbols {
         "building.columns.fill", "graduationcap.fill", "cross.case.fill", "stethoscope",
         "pills.fill", "airplane", "suitcase.fill", "bed.double.fill",
         "fork.knife", "cart.fill", "creditcard.fill", "pawprint.fill",
-        "leaf.fill", "dumbbell.fill", "star.fill", FactCard.defaultSymbol,
+        "leaf.fill", "dumbbell.fill", "star.fill", "figure.child",
+        "bicycle", "wrench.and.screwdriver.fill", "book.fill", FactCard.defaultSymbol,
     ]
 
     /// Значки поля на выбор: по видам и подписям, без повторов
@@ -119,14 +140,85 @@ enum FactSymbols {
         return all.filter { seen.insert($0).inserted }
     }()
 
-    /// Все имена, которые этот файл может вернуть, — для теста существования
+    /// Все имена, которые этот файл может вернуть, и значки видов карточки —
+    /// для теста существования
     static var allNames: Set<String> {
         Set(cardChoices + itemChoices + FactItem.Kind.allCases.map(kindSymbol))
             .union(FactItemAction.allCases.map(actionGlyph))
+            .union(FactCard.Style.allCases.map(\.symbol))
     }
 
     /// Есть ли такой значок в системе: агент может выдумать имя
     static func isAvailable(_ name: String) -> Bool {
         !name.isEmpty && UIImage(systemName: name) != nil
+    }
+
+    // MARK: - Цвет по теме
+
+    /// Правило цвета: основы слов (Snowball, как в поиске) — «даче» и «дача»
+    /// совпадают, «Домодедово» и «дом» — нет
+    struct ColorRule: Sendable {
+        let stems: Set<String>
+        let color: String
+
+        init(_ keywords: [String], color: String) {
+            stems = Set(keywords.map { SearchText.stem(SearchText.normalize($0)) })
+            self.color = color
+        }
+
+        func matches(_ tokens: [SearchToken]) -> Bool {
+            tokens.contains { stems.contains($0.stem) || stems.contains($0.word) }
+        }
+    }
+
+    /// Спокойные цвета палитры по темам, как советует инструкция агенту:
+    /// дом — бирюзовый, дача — зелёный, машина и коды — оранжевый, связь —
+    /// синий, работа и реквизиты — графит. Порядок важен: «Wi-Fi на даче» —
+    /// дача, «Wi-Fi дома» — связь, «Дом Камилы» — дом
+    static let colorRules: [ColorRule] = [
+        .init(["дача", "сад", "огород", "участок", "снт", "лес", "баня"], color: "green"),
+        .init(["wifi", "wi", "вайфай", "интернет", "роутер", "сеть", "связь", "провайдер", "модем"], color: "blue"),
+        .init(["дом", "квартира", "кв", "домофон", "подъезд", "этаж", "жильё", "апартаменты", "комната", "соседи", "консьерж"], color: "teal"),
+        .init(["машина", "авто", "автомобиль", "госномер", "парковка", "паркинг", "гараж", "шлагбаум", "ворота", "калитка", "осаго", "каско"], color: "orange"),
+        .init(["работа", "офис", "реквизиты", "инн", "кпп", "огрн", "бик", "банк", "счёт", "пропуск", "компания", "ооо", "ип", "налог"], color: "graphite"),
+        .init(["врач", "доктор", "клиника", "больница", "поликлиника", "логопед", "стоматолог", "здоровье", "аптека", "анализы", "лекарства"], color: "pink"),
+        .init(["рождения", "подарок", "семья", "мама", "папа", "бабушка", "дедушка", "друг", "подруга", "няня", "школа", "праздник"], color: "purple"),
+        .init(["поездка", "отель", "гостиница", "рейс", "билет", "виза", "отпуск", "путешествие", "аэропорт", "вокзал"], color: "indigo"),
+    ]
+
+    /// Цвет по значку, если ни название, ни подписи не подсказали. Имя
+    /// сравнивается целыми частями: «car» — это «car.fill», но не «cart.fill»
+    private static let symbolColors: [(prefix: String, color: String)] = [
+        ("leaf", "green"), ("tree", "green"), ("camera.macro", "green"),
+        // Не «key»: ключ ставит разбор «запомни» любой карточке с кодом, а коды — оранжевые
+        ("house", "teal"), ("building.2", "teal"), ("door", "teal"), ("stairs", "teal"), ("bed", "teal"),
+        ("car", "orange"), ("fuelpump", "orange"), ("parkingsign", "orange"), ("bicycle", "orange"), ("pawprint", "orange"),
+        ("wifi", "blue"), ("antenna", "blue"), ("network", "blue"), ("tv", "blue"), ("globe", "blue"),
+        ("briefcase", "graphite"), ("building.columns", "graphite"), ("creditcard", "graphite"), ("banknote", "graphite"),
+        ("wrench", "graphite"), ("lock", "graphite"),
+        ("heart", "pink"), ("cross", "pink"), ("stethoscope", "pink"), ("pills", "pink"),
+        ("person", "purple"), ("figure", "purple"), ("gift", "purple"), ("graduationcap", "purple"), ("book", "purple"),
+        ("airplane", "indigo"), ("suitcase", "indigo"),
+    ]
+
+    /// Цвет новой карточки, если его не выбрали ни агент, ни владелец: по
+    /// названию, затем по подписям полей, по значку и по видам полей. Ничего
+    /// не подошло — индиго, как у новой папки
+    static func suggestedColor(title: String, symbol: String? = nil, items: [FactItem] = []) -> String {
+        if let color = ruleColor(for: title) { return color }
+        if let color = ruleColor(for: items.map(\.label).joined(separator: " ")) { return color }
+        if let symbol, let color = symbolColors.first(where: { symbol == $0.prefix || symbol.hasPrefix($0.prefix + ".") })?.color {
+            return color
+        }
+        if items.contains(where: { $0.kind == .wifi }) { return "blue" }
+        if items.contains(where: { $0.kind == .code }) { return "orange" }
+        if items.contains(where: { $0.kind == .address }) { return "teal" }
+        return FactCard.defaultColor
+    }
+
+    private static func ruleColor(for text: String) -> String? {
+        let tokens = SearchText.tokens(in: text)
+        guard !tokens.isEmpty else { return nil }
+        return colorRules.first { $0.matches(tokens) }?.color
     }
 }

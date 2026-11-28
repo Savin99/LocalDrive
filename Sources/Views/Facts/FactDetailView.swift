@@ -1,7 +1,8 @@
 import SwiftUI
 
 // Экран одной карточки: сама карточка, когда создана и изменена, правка,
-// «Поделиться» и удаление
+// «Поделиться» и удаление. Фон светится цветом карточки — как экран папки
+// светится цветом папки
 struct FactDetailView: View {
     let cardID: UUID
 
@@ -15,16 +16,17 @@ struct FactDetailView: View {
 
     var body: some View {
         ZStack {
-            Theme.background.ignoresSafeArea()
+            AppBackdrop(glow: card.map { Theme.color($0.color) } ?? .white)
 
             if let card {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         FactCardView(card: card)
-                        Text(dates(of: card))
+                        Label(dates(of: card), systemImage: "clock")
+                            .labelStyle(.titleAndIcon)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
+                            .padding(.horizontal, 8)
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 8)

@@ -3,7 +3,8 @@ import SwiftUI
 // Третья страница главного экрана — библиотека карточек фактов. Карточки
 // стоят одной колонкой целиком: домофон и адрес видны и нажимаются сразу,
 // без перехода внутрь. Шапка карточки открывает её экран с правкой и
-// удалением, «+» — редактор новой
+// удалением, «+» — редактор новой. Фон — точечный со свечением, как у чата
+// и главного экрана
 struct FactsView: View {
     @Environment(FactStore.self) private var store
 
@@ -19,16 +20,10 @@ struct FactsView: View {
     var body: some View {
         NavigationStack(path: $path) {
             ZStack {
-                Theme.background.ignoresSafeArea()
+                AppBackdrop()
 
                 if store.cards.isEmpty {
-                    EmptyStateView(
-                        icon: "square.text.square",
-                        title: "Карточек пока нет",
-                        subtitle: "Попросите чат: «запомни: у Камилы домофон 45, этаж 3, адрес Тверская 5» — или нажмите +",
-                        actionTitle: "Создать карточку",
-                        action: { isCreating = true }
-                    )
+                    emptyState
                 } else if isSearching {
                     results
                 } else {
@@ -76,6 +71,7 @@ struct FactsView: View {
                 title: "Ничего не нашлось",
                 subtitle: "Попробуйте имя или название поля: «Камила», «домофон»"
             )
+            .transition(.opacity)
         } else {
             list(found)
         }
@@ -83,17 +79,20 @@ struct FactsView: View {
 
     private func list(_ matches: [FactSearch.Match]) -> some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                Text(pluralize(matches.count, "карточка", "карточки", "карточек"))
-                    .font(.system(.subheadline, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                    .padding(.horizontal, 4)
+            LazyVStack(alignment: .leading, spacing: 12) {
+                Text(isSearching
+                     ? "Найдено: " + pluralize(matches.count, "карточка", "карточки", "карточек")
+                     : pluralize(matches.count, "карточка", "карточки", "карточек"))
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+                    .padding(.horizontal, 6)
 
                 ForEach(matches, id: \.card.id) { match in
                     FactCardView(card: match.card, highlighted: match.itemIDs) {
                         path.append(match.card.id)
                     }
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
                 }
             }
             .padding(.horizontal, 16)
@@ -101,7 +100,80 @@ struct FactsView: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.immediately)
-        .animation(.snappy(duration: 0.25), value: matches.map(\.card))
+        .animation(.snappy(duration: 0.28), value: matches.map(\.card))
+        .animation(.snappy(duration: 0.28), value: matches.map(\.itemIDs))
+    }
+
+    // MARK: - Пустая страница
+
+    /// Три карточки-наброска веером — какие бывают карточки, без выдуманных
+    /// данных — и что сказать чату
+    private var emptyState: some View {
+        VStack(spacing: 22) {
+            sketches
+                .accessibilityHidden(true)
+
+            VStack(spacing: 8) {
+                Text("Карточек пока нет")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(Theme.ink)
+                Text("Попросите чат: «запомни: у Камилы домофон 45, этаж 3, адрес Тверская 5» — или нажмите +")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 36)
+
+            Button {
+                isCreating = true
+            } label: {
+                Label("Создать карточку", systemImage: "plus")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 20)
+                    .frame(height: 44)
+                    .primaryCapsule()
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, 40)
+    }
+
+    private var sketches: some View {
+        ZStack {
+            sketch(symbol: "wifi", color: "blue", widths: [58, 40])
+                .rotationEffect(.degrees(-9))
+                .offset(x: -70, y: 14)
+            sketch(symbol: "car.fill", color: "orange", widths: [52, 34])
+                .rotationEffect(.degrees(8))
+                .offset(x: 70, y: 12)
+            sketch(symbol: "house.fill", color: "teal", widths: [72, 48])
+                .offset(y: -4)
+        }
+        .frame(height: 132)
+    }
+
+    private func sketch(symbol: String, color: String, widths: [CGFloat]) -> some View {
+        let tint = Theme.color(color)
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(alignment: .leading, spacing: 9) {
+            Image(systemName: symbol)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(tint)
+            Capsule().fill(Theme.ink.opacity(0.16)).frame(width: widths[0], height: 7)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(0.14))
+                .frame(height: 22)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(tint.opacity(0.55)).frame(width: widths[1], height: 6).padding(.leading, 8)
+                }
+        }
+        .padding(13)
+        .frame(width: 124, height: 100, alignment: .topLeading)
+        .background(Theme.card, in: shape)
+        .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.08), radius: 12, y: 6)
     }
 }
 

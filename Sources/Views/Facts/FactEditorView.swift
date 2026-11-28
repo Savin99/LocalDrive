@@ -1,10 +1,11 @@
 import SwiftUI
 
-// Редактор карточки: название, поля (вид, подпись, значение, значок),
-// цвет и значок карточки. Хранилище он не трогает: готовую карточку отдаёт
-// в `onSave`, а добавить её или заменить решает тот, кто открыл редактор.
-// card == nil — новая карточка; карточка, которой ещё нет в хранилище, —
-// черновик от чата: всё заполнено, id сохраняется
+// Редактор карточки: название и подпись, вид, поля (вид, подпись, значение,
+// значок), цвет и значок карточки. Сверху — сама карточка, как она встанет
+// на страницу: меняется вместе с каждым полем. Хранилище редактор не трогает:
+// готовую карточку отдаёт в `onSave`, а добавить её или заменить решает тот,
+// кто открыл редактор. card == nil — новая карточка; карточка, которой ещё нет
+// в хранилище, — черновик от чата: всё заполнено, id сохраняется
 struct FactEditorView: View {
     @Environment(\.dismiss) private var dismiss
     /// Только чтобы назвать экран «Изменить» или «Новая»: редактор работает и без хранилища
@@ -14,11 +15,15 @@ struct FactEditorView: View {
     private let onSave: (FactCard) -> Void
 
     @State private var title: String
+    @State private var subtitle: String
     @State private var symbol: String
     @State private var color: String
+    @State private var style: FactCard.Style
     @State private var items: [FactItem]
     /// Значок выбран руками — больше не подбираем его по названию
     @State private var symbolChosen: Bool
+    /// Цвет выбран руками — больше не подбираем его по теме
+    @State private var colorChosen: Bool
     /// Поле, для которого открыт выбор значка
     @State private var symbolTarget: SymbolTarget?
 
@@ -30,11 +35,14 @@ struct FactEditorView: View {
         original = card
         self.onSave = onSave
         _title = State(initialValue: card?.title ?? "")
+        _subtitle = State(initialValue: card?.subtitle ?? "")
         _symbol = State(initialValue: card?.symbol ?? FactCard.defaultSymbol)
         _color = State(initialValue: card?.color ?? FactCard.defaultColor)
+        _style = State(initialValue: card?.style ?? .auto)
         let items = card?.items ?? []
         _items = State(initialValue: items.isEmpty ? [FactItem(kind: .text, label: "", value: "")] : items)
         _symbolChosen = State(initialValue: card != nil)
+        _colorChosen = State(initialValue: card != nil)
     }
 
     private var accent: Color { Theme.color(color) }
@@ -68,19 +76,14 @@ struct FactEditorView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Theme.background.ignoresSafeArea()
+                AppBackdrop(glow: accent)
 
                 ScrollView {
                     VStack(spacing: 24) {
                         preview
 
-                        section("НАЗВАНИЕ") {
-                            TextField("Например, Дом Камилы", text: $title)
-                                .font(.body)
-                                .padding(14)
-                                .cardStyle(cornerRadius: 14)
-                                .accessibilityIdentifier("factTitleField")
-                        }
+                        section("НАЗВАНИЕ") { titleFields }
+                        section("ВИД") { stylePicker }
 
                         section("ПОЛЯ") {
                             VStack(spacing: 12) {
@@ -121,9 +124,13 @@ struct FactEditorView: View {
             }
             .onChange(of: title) { _, newTitle in
                 // «Дом Камилы» сам получает домик, «Wi-Fi на даче» — значок сети
-                guard !symbolChosen else { return }
-                symbol = FactSymbols.labelSymbol(newTitle) ?? FactCard.defaultSymbol
+                if !symbolChosen {
+                    symbol = FactSymbols.labelSymbol(newTitle) ?? FactCard.defaultSymbol
+                }
+                suggestColor()
             }
+            // Подписи полей тоже подсказывают тему: «Домофон» — это дом
+            .onChange(of: items.map(\.label)) { _, _ in suggestColor() }
             .sheet(item: $symbolTarget) { target in
                 if let index = items.firstIndex(where: { $0.id == target.id }) {
                     FactSymbolPicker(
@@ -140,26 +147,110 @@ struct FactEditorView: View {
 
     // MARK: - Образец
 
+    /// Карточка, как она встанет на страницу. Нажатия выключены: это образец,
+    /// а VoiceOver его пропускает — всё то же есть в полях ниже
     private var preview: some View {
-        VStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(accent.opacity(0.15))
-                    .frame(width: 72, height: 72)
-                Image(systemName: FactSymbols.isAvailable(symbol) ? symbol : FactCard.defaultSymbol)
-                    .font(.system(size: 30, weight: .medium))
-                    .foregroundStyle(accent)
+        FactCardView(card: previewCard, onOpen: {})
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .animation(.snappy(duration: 0.25), value: previewCard)
+    }
+
+    private var previewCard: FactCard {
+        FactCard(
+            id: original?.id ?? Self.previewID,
+            title: trimmedTitle.isEmpty ? "Без названия" : trimmedTitle,
+            subtitle: subtitle,
+            symbol: FactSymbols.isAvailable(symbol) ? symbol : FactCard.defaultSymbol,
+            color: color,
+            style: style,
+            items: filledItems,
+            // Постоянные даты: иначе образец «менялся» бы при каждом обновлении экрана
+            createdAt: original?.createdAt ?? .distantPast,
+            updatedAt: original?.updatedAt ?? .distantPast
+        )
+    }
+
+    private static let previewID = UUID(uuidString: "00000000-0000-0000-0000-00000000F4C7")!
+
+    private var titleFields: some View {
+        VStack(spacing: 0) {
+            TextField("Например, Дом Камилы", text: $title)
+                .font(.body)
+                .padding(14)
+                .accessibilityIdentifier("factTitleField")
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
+                .padding(.leading, 14)
+            TextField("Подпись — необязательно", text: $subtitle)
+                .font(.subheadline)
+                .padding(14)
+                .accessibilityIdentifier("factSubtitleField")
+        }
+        .cardStyle(cornerRadius: 14)
+    }
+
+    // MARK: - Вид
+
+    private var stylePicker: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 2) {
+                ForEach(FactCard.Style.allCases, id: \.self) { option in
+                    styleOption(option)
+                }
             }
-            Text(trimmedTitle.isEmpty ? "Без названия" : trimmedTitle)
-                .font(.headline)
-                .foregroundStyle(trimmedTitle.isEmpty ? .secondary : .primary)
-                .multilineTextAlignment(.center)
-            Text(pluralize(filledItems.count, "поле", "поля", "полей"))
+            .padding(4)
+            .cardStyle(cornerRadius: 16)
+
+            Text(styleHint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+                .contentTransition(.opacity)
         }
-        .animation(.snappy(duration: 0.2), value: symbol)
-        .animation(.snappy(duration: 0.2), value: color)
+    }
+
+    private func styleOption(_ option: FactCard.Style) -> some View {
+        let selected = style == option
+        return Button {
+            withAnimation(.snappy(duration: 0.25)) { style = option }
+        } label: {
+            VStack(spacing: 5) {
+                Image(systemName: option.symbol)
+                    .font(.subheadline.weight(.medium))
+                    .frame(height: 20)
+                Text(option.title)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(selected ? accent : Color.secondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 54)
+            .background {
+                if selected {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(accent.opacity(0.13))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Вид: \(option.title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("factStyle-\(option.rawValue)")
+    }
+
+    /// Что делает выбранный вид; у «Авто» — какой вид он выбрал сейчас
+    private var styleHint: String {
+        switch style {
+        case .auto: "По полям карточки — сейчас «\(FactCard.automaticStyle(for: filledItems).title)»"
+        case .minimal: "Подпись над значением — и ничего лишнего"
+        case .hero: "Главный код или пароль — крупно, короткие поля — строкой под ним"
+        case .compact: "Короткие поля — сеткой в две колонки"
+        case .note: "Текст абзацем — для памяток и заметок"
+        }
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -317,6 +408,7 @@ struct FactEditorView: View {
             ForEach(Theme.palette, id: \.name) { item in
                 Button {
                     color = item.name
+                    colorChosen = true
                 } label: {
                     Circle()
                         .fill(item.color)
@@ -366,6 +458,13 @@ struct FactEditorView: View {
 
     // MARK: - Действия
 
+    /// Цвет по теме — пока владелец не выбрал свой: «Дача» — зелёная,
+    /// «Машина» — оранжевая, поля «Домофон» и «Этаж» — бирюзовые
+    private func suggestColor() {
+        guard !colorChosen else { return }
+        color = FactSymbols.suggestedColor(title: trimmedTitle, symbol: symbol, items: filledItems)
+    }
+
     private func setKind(_ kind: FactItem.Kind, for id: UUID) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         let old = items[index]
@@ -401,8 +500,10 @@ struct FactEditorView: View {
         }
         var card = original ?? FactCard(title: trimmedTitle, items: [])
         card.title = trimmedTitle
+        card.subtitle = FactCard.cleanSubtitle(subtitle)
         card.symbol = FactSymbols.isAvailable(symbol) ? symbol : FactCard.defaultSymbol
         card.color = Theme.palette.contains(where: { $0.name == color }) ? color : FactCard.defaultColor
+        card.style = style
         card.items = cleaned
         card.updatedAt = Date()
         onSave(card)
