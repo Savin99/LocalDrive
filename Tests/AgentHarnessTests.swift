@@ -84,6 +84,16 @@ final class AgentHarnessTests: XCTestCase {
         return StubURLProtocol.Reply(status: 200, body: Data(raw.utf8), headers: ["Content-Type": "text/event-stream"])
     }
 
+    private static func textReply(_ text: String) -> StubURLProtocol.Reply {
+        let msg: CloudJSON = ["id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                              "content": [["type": "output_text", "text": .string(text), "annotations": []]]]
+        return sse([
+            ["type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": .string(text)],
+            ["type": "response.output_item.done", "output_index": 0, "item": msg],
+            ["type": "response.completed", "response": ["id": "resp_1", "status": "completed", "output": [msg]]],
+        ])
+    }
+
     private static func genUIReply(_ text: String) -> StubURLProtocol.Reply {
         let json = String(data: (["version": 1, "mode": "text", "text": .string(text), "state": [], "computed": [], "blocks": [], "sources": [], "followups": []] as CloudJSON).data, encoding: .utf8)!
         let msg: CloudJSON = ["id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
@@ -130,7 +140,7 @@ final class AgentHarnessTests: XCTestCase {
         let png = try makePNG()
         let item = try await attach(png, named: "Фото.png")
 
-        StubURLProtocol.reset([Self.genUIReply("Вижу бланк, подскажу поля для заполнения.")])
+        StubURLProtocol.reset([Self.textReply("Вижу бланк, подскажу поля для заполнения.")])
         session.send("", attaching: [item])
         try await finish(session)
 
@@ -142,6 +152,7 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertTrue(text.contains("\(item.id) — «Фото.png»"), text)
         let images = content.filter { $0["type"]?.string == "input_image" }
         XCTAssertEqual(images.count, 1)
+        XCTAssertEqual(images.first?["detail"]?.string, "original", "для чтения бланков используется detail: original")
         XCTAssertTrue(images.first?["image_url"]?.string?.hasPrefix("data:image/jpeg;base64,") == true)
     }
 
@@ -154,7 +165,7 @@ final class AgentHarnessTests: XCTestCase {
         ])
         let item = try await attach(pdf, named: "Бланк_заявления.pdf")
 
-        StubURLProtocol.reset([Self.genUIReply("Прочитал все три страницы бланка.")])
+        StubURLProtocol.reset([Self.textReply("Прочитал все три страницы бланка.")])
         session.send("Мне надо заполнить ребенок тася мама ольга", attaching: [item])
         try await finish(session)
 
@@ -163,13 +174,17 @@ final class AgentHarnessTests: XCTestCase {
         let content = try XCTUnwrap(userTurn["content"]?.array)
         let images = content.filter { $0["type"]?.string == "input_image" }
         XCTAssertEqual(images.count, 3, "модель должна получить все 3 страницы PDF, а не только первую")
+        // Перед каждым кадром стоит текстовая метка файла и страницы
+        let labels = content.compactMap { $0["type"]?.string == "input_text" ? $0["text"]?.string : nil }
+        XCTAssertTrue(labels.contains { $0.contains("стр. 1/3") })
+        XCTAssertTrue(labels.contains { $0.contains("стр. 3/3") })
         let text = content.first { $0["type"]?.string == "input_text" }?["text"]?.string ?? ""
         XCTAssertTrue(text.contains("(3 стр.)"), text)
         XCTAssertTrue(text.contains("Титульная страница"), "текст 1-й страницы извлечён")
         XCTAssertTrue(text.contains("Даты отсутствия"), "текст 3-й страницы извлечён")
     }
 
-    // MARK: - Повторный просмотр вложения (view_attachment и view_document("a1"))
+    // MARK: - Append-only история и повторный просмотр вложения (view_attachment / view_document("a1"))
 
     func testAgentCanReopenAttachmentOnLaterTurnViaViewAttachmentAndViewDocument() async throws {
         let (session, _) = cloudSession()
@@ -177,26 +192,24 @@ final class AgentHarnessTests: XCTestCase {
         let item = try await attach(pdf, named: "Бланк.pdf")
 
         // Ход 1: отправляем бланк
-        StubURLProtocol.reset([Self.genUIReply("Принял бланк.")])
+        StubURLProtocol.reset([Self.textReply("Принял бланк.")])
         session.send("вот бланк", attaching: [item])
         try await finish(session)
 
-        // Ход 2: просим пересмотреть; модель вызывает view_attachment(id: a1)
+        // Ход 2: префикс строго append-only — ранее отправленные кадры не вырезаются,
+        // а агент при желании всё равно может полистать страницы через view_attachment
         StubURLProtocol.reset([
-            Self.toolCall("view_attachment", ["id": .string(item.id), "pages": .null], callID: "call_va"),
-            Self.genUIReply("Вот какие поля нужно заполнить."),
+            Self.toolCall("view_attachment", ["id": .string(item.id), "pages": .null, "char_offset": .null], callID: "call_va"),
+            Self.textReply("Вот какие поля нужно заполнить."),
         ])
         session.send("Прочитай и дай заполнить чем")
         try await finish(session)
 
-        // В первом запросе 2-го хода старые картинки вырезаны с подсказкой view_attachment
         let firstTurn2JSON = try body(0)
         let firstTurn2Images = (firstTurn2JSON["input"]?.array ?? [])
             .flatMap { $0["content"]?.array ?? [] }
             .filter { $0["type"]?.string == "input_image" }
-        XCTAssertTrue(firstTurn2Images.isEmpty, "картинка прошлого хода не уходит повторно")
-        let firstOfTurn2 = try XCTUnwrap(String(data: XCTUnwrap(StubURLProtocol.requests[0].httpBody), encoding: .utf8))
-        XCTAssertTrue(firstOfTurn2.contains("view_attachment"))
+        XCTAssertEqual(firstTurn2Images.count, 2, "append-only префикс не мутирует отправленные ранее картинки")
 
         // Во втором запросе 2-го хода инструмент вернул картинки обеих страниц и текст
         let secondOfTurn2 = try body(1)
@@ -211,7 +224,7 @@ final class AgentHarnessTests: XCTestCase {
         // Также проверяем, что view_document("a1") прозрачно открывает вложение
         StubURLProtocol.reset([
             Self.toolCall("view_document", ["id": .string(item.id), "pages": [2]], callID: "call_vd"),
-            Self.genUIReply("На второй странице — подпись."),
+            Self.textReply("На второй странице — подпись."),
         ])
         session.send("Посмотри на док")
         try await finish(session)
@@ -220,7 +233,7 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertEqual(delegatedOutput.filter { $0["type"]?.string == "input_image" }.count, 1)
     }
 
-    // MARK: - propose_file_actions не обрывает ход, а «Отклонить» видно агенту
+    // MARK: - propose_file_actions не обрывает ход, а «Отклонить» видно агенту как developer-событие
 
     func testProposeFileActionsLetsAgentFinishTurnAndRecordsDecline() async throws {
         let (session, _) = cloudSession()
@@ -234,7 +247,7 @@ final class AgentHarnessTests: XCTestCase {
                 "summary": "Сохранить скан в Документы",
                 "actions": [["action": "save_attachment", "attachment_id": .string(item.id), "folder_id": .string(folder.id.uuidString)]],
             ], callID: "call_prop"),
-            Self.genUIReply("Подготовил карточку сохранения, а заодно разобрал поля бланка."),
+            Self.textReply("Подготовил карточку сохранения, а заодно разобрал поля бланка."),
         ])
         session.send("разбери и сохрани", attaching: [item])
         try await finish(session)
@@ -244,17 +257,20 @@ final class AgentHarnessTests: XCTestCase {
         XCTAssertEqual(answer.text, "Подготовил карточку сохранения, а заодно разобрал поля бланка.")
         XCTAssertEqual(answer.cards.count, 1, "карточка предложения сохранилась вместе с текстом ответа")
 
-        // Пользователь отклонил карточку — агент видит это в следующем запросе
+        // Пользователь отклонил карточку — агент видит это в следующем запросе как developer-событие
         session.recordProposalDecision("Действие пользователя: отклонил предложение «Сохранить скан в Документы» — ничего не изменилось", kind: "file_declined")
-        StubURLProtocol.reset([Self.genUIReply("Хорошо, сохранять не будем.")])
+        StubURLProtocol.reset([Self.textReply("Хорошо, сохранять не будем.")])
         session.send("не надо сохранять, только прочитай")
         try await finish(session)
 
-        let nextRaw = try XCTUnwrap(String(data: XCTUnwrap(StubURLProtocol.requests.first?.httpBody), encoding: .utf8))
-        XCTAssertTrue(nextRaw.contains("отклонил предложение"), "агент должен видеть, что пользователь отклонил карточку")
+        let nextJSON = try body(0)
+        let devEvent = (nextJSON["input"]?.array ?? []).first {
+            $0["role"]?.string == "developer" && ($0["content"]?.string?.contains("отклонил предложение") == true)
+        }
+        XCTAssertNotNil(devEvent, "решение по карточке должно передаваться developer-сообщением, а не от имени user")
     }
 
-    // MARK: - Облачный чат не перехватывается локальными правилами
+    // MARK: - Облачный чат не перехватывается локальными правилами (в т.ч. ownerAnswer)
 
     func testCloudModeIsNotHijackedByLocalFileCommandOrAttachmentAnswer() async throws {
         let (session, _) = cloudSession()
@@ -262,11 +278,202 @@ final class AgentHarnessTests: XCTestCase {
         let png = try makePNG()
         let item = try await attach(png, named: "бланк.png")
 
-        StubURLProtocol.reset([Self.genUIReply("Понял, сначала помогу заполнить, потом решим с папкой.")])
+        StubURLProtocol.reset([Self.textReply("Понял, сначала помогу заполнить, потом решим с папкой.")])
         session.send("положи в семью после того как проверишь", attaching: [item])
         try await finish(session)
 
         XCTAssertEqual(StubURLProtocol.requests.count, 1, "в облачном режиме команды не перехватываются локальным ChatFileCommand")
         XCTAssertEqual(session.messages.last?.text, "Понял, сначала помогу заполнить, потом решим с папкой.")
+    }
+
+    func testCloudModeOwnerIntroductionGoesToAgentWithProposeSetOwner() async throws {
+        let (session, search) = cloudSession()
+        store.createFolder(name: "Паспорта", icon: "folder.fill", color: "indigo")
+        let folder = try XCTUnwrap(store.folders.last)
+        store.importData(Data("ПАСПОРТ\nФамилия САВИН\nИмя ИЛЬЯ\nОтчество АНДРЕЕВИЧ\nPNRUSSAVIN<<IL98<ANDREEVI3<<<<<<<<<<<<<<<<<<\n4601234561RUS9001011M<<<<<<<1100620770120<34".utf8),
+                         preferredName: "паспорт.txt", to: folder)
+        search.reconcile()
+        await search.waitUntilIdle()
+
+        StubURLProtocol.reset([
+            Self.toolCall("propose_set_owner", ["full_name": "Савин Илья Андреевич"], callID: "call_owner"),
+            Self.textReply("Приятно познакомиться! Предложил запомнить вас как владельца."),
+        ])
+        session.send("Я Илья, помоги проверить документы")
+        try await finish(session)
+
+        XCTAssertEqual(StubURLProtocol.requests.count, 2, "в облачном режиме «Я Илья…» идёт агенту, а не перехватывается ownerAnswer")
+        XCTAssertEqual(session.messages.last?.ownerSuggestion?.name, "Савин И. А.")
+    }
+
+    // MARK: - P0/P1 регрессии OpenAI Responses API и качества контекста
+
+    func testAppendOnlyPrefixFreezesDeveloperAndAppendsVaultDelta() async throws {
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        let engine = CloudChatEngine(
+            configuration: .init(provider: .openAI, baseURL: CloudProvider.openAI.defaultBaseURL, apiKey: "k", model: .luna, reasoning: .auto),
+            search: search, session: StubURLProtocol.session(), sleep: { _ in }
+        )
+        engine.documentIndex = "d1 · passport_ru · Паспорт · Савин И. А. · Паспорта"
+        StubURLProtocol.reset([Self.textReply("Понял."), Self.textReply("Вижу новый документ d2.")])
+
+        _ = try await engine.respond(to: "привет")
+        engine.documentIndex += "\nd2 · other · Налоги 2026 · — · Работа"
+        _ = try await engine.respond(to: "а что нового?")
+
+        let firstDev = try body(0)["input"]?.array?.first
+        let secondDev = try body(1)["input"]?.array?.first
+        XCTAssertEqual(firstDev, secondDev, "developer[0] обязан оставаться неизменным для кэша и сохранности reasoning")
+        let delta = (try body(1)["input"]?.array ?? []).dropFirst().first {
+            $0["role"]?.string == "developer" && ($0["content"]?.string?.contains("Налоги 2026") == true)
+        }
+        XCTAssertNotNil(delta, "изменение описи дописывается append-only developer-дельтой в конец истории")
+    }
+
+    func testEmptyAnswerNudgeResetsGenUIStreamFeedAndDeliversSecondJSON() async throws {
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        let engine = CloudChatEngine(
+            configuration: .init(provider: .openAI, baseURL: CloudProvider.openAI.defaultBaseURL, apiKey: "k", model: .luna, reasoning: .auto),
+            search: search, session: StubURLProtocol.session(), sleep: { _ in }
+        )
+        engine.genUI = true
+        StubURLProtocol.reset([
+            Self.genUIReply(""),
+            Self.genUIReply("Готовый ответ после nudge"),
+        ])
+
+        var feed = GenUIStreamFeed()
+        var newResponses = 0
+        let reply = try await engine.respond(to: "тест") { event in
+            switch event {
+            case .newResponse:
+                newResponses += 1
+                feed = GenUIStreamFeed()
+            case .answerDelta(let delta):
+                feed.feed(delta)
+            default:
+                break
+            }
+        }
+        feed.finish()
+        XCTAssertEqual(newResponses, 1, "nudge должен присылать событие .newResponse для сброса закрытого GenUIStreamParser")
+        XCTAssertEqual(feed.model.text, "Готовый ответ после nudge")
+        XCTAssertTrue(reply.text.contains("Готовый ответ после nudge"))
+    }
+
+    func testIncompleteRefusalAndMalformedToolCallAreHandledCleanly() async throws {
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        let engine = CloudChatEngine(
+            configuration: .init(provider: .openAI, baseURL: CloudProvider.openAI.defaultBaseURL, apiKey: "k", model: .luna, reasoning: .auto),
+            search: search, session: StubURLProtocol.session(), sleep: { _ in }
+        )
+
+        // 1. Refusal не вызывает emptyAnswerNudge даже на английском
+        let refusalMsg: CloudJSON = ["id": "msg_r", "type": "message", "role": "assistant", "status": "completed",
+                                     "content": [["type": "refusal", "refusal": "I cannot comply."]]]
+        StubURLProtocol.reset([Self.sse([
+            ["type": "response.refusal.delta", "delta": "I cannot comply."],
+            ["type": "response.output_item.done", "output_index": 0, "item": refusalMsg],
+            ["type": "response.completed", "response": ["id": "resp_r", "status": "completed", "output": [refusalMsg]]],
+        ])])
+        let refused = try await engine.respond(to: "запрос")
+        XCTAssertTrue(refused.isRefusal)
+        XCTAssertEqual(refused.text, "I cannot comply.")
+        XCTAssertEqual(StubURLProtocol.requests.count, 1, "на refusal повторный nudge не запускается")
+
+        // 2. response.incomplete с незавершённым function_call НЕ исполняет инструмент
+        let brokenCall: CloudJSON = ["id": "fc_bad", "type": "function_call", "status": "incomplete",
+                                     "call_id": "call_bad", "name": "list_folders", "arguments": "{broken"]
+        StubURLProtocol.reset([Self.sse([
+            ["type": "response.output_text.delta", "delta": "Часть ответа"],
+            ["type": "response.output_item.done", "output_index": 0, "item": brokenCall],
+            ["type": "response.incomplete", "response": [
+                "id": "resp_inc", "status": "incomplete",
+                "incomplete_details": ["reason": "max_output_tokens"],
+                "output": [brokenCall],
+            ]],
+        ])])
+        let incomplete = try await engine.respond(to: "длинный запрос")
+        XCTAssertEqual(incomplete.incompleteReason, "max_output_tokens")
+        XCTAssertEqual(StubURLProtocol.requests.count, 1, "битый/незавершённый tool call при incomplete не исполняется")
+    }
+
+    func testTransient503RetriesAndQuota429DoesNotRetry() async throws {
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        let engine = CloudChatEngine(
+            configuration: .init(provider: .openAI, baseURL: CloudProvider.openAI.defaultBaseURL, apiKey: "k", model: .luna, reasoning: .auto),
+            search: search, session: StubURLProtocol.session(), sleep: { _ in }
+        )
+        StubURLProtocol.reset([
+            StubURLProtocol.Reply(status: 503, body: Data(#"{"error":{"code":"server_is_overloaded","message":"busy"}}"#.utf8), headers: ["Retry-After": "1"]),
+            Self.textReply("Успешно после повтора."),
+        ])
+        let ok = try await engine.respond(to: "привет")
+        XCTAssertEqual(ok.text, "Успешно после повтора.")
+        XCTAssertEqual(StubURLProtocol.requests.count, 2)
+
+        // Нехватка баланса (insufficient_quota) не должна повторяться
+        StubURLProtocol.reset([
+            StubURLProtocol.Reply(status: 429, body: Data(#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#.utf8)),
+        ])
+        do {
+            _ = try await engine.respond(to: "ещё")
+            XCTFail("ждали quotaExceeded")
+        } catch {
+            XCTAssertEqual(error as? CloudFailure, .quotaExceeded)
+            XCTAssertEqual(StubURLProtocol.requests.count, 1, "ошибка квоты не повторяется")
+        }
+    }
+
+    func testRecordDecisionDuringStreamingIsNotLost() async throws {
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        let engine = CloudChatEngine(
+            configuration: .init(provider: .openAI, baseURL: CloudProvider.openAI.defaultBaseURL, apiKey: "k", model: .luna, reasoning: .auto),
+            search: search, session: StubURLProtocol.session(), sleep: { _ in }
+        )
+        StubURLProtocol.reset([Self.textReply("Ответ 1"), Self.textReply("Ответ 2")])
+        _ = try await engine.respond(to: "вопрос 1") { event in
+            if case .text = event {
+                // Имитируем нажатие «Принять» на карточке ПРЯМО во время стрима
+                engine.recordDecision("Пользователь принял сохранение файла в Паспорта")
+            }
+        }
+        _ = try await engine.respond(to: "вопрос 2")
+        let raw = String(data: try XCTUnwrap(StubURLProtocol.requests[1].httpBody), encoding: .utf8) ?? ""
+        XCTAssertTrue(raw.contains("Пользователь принял сохранение файла в Паспорта"), "решение во время стрима не должно затираться в finish()")
+    }
+
+    func testMultiPageGetDocumentPaginationAndSmartNumberMasking() async throws {
+        // 1. Умная маска сохраняет годы и даты, но закрывает номера и коды подразделений
+        XCTAssertEqual(SearchService.withoutNumbers("Налоги 2025 и 2026 от 01.03.2025"), "Налоги 2025 и 2026 от 01.03.2025")
+        XCTAssertEqual(SearchService.withoutNumbers("Договор № 1234567 код 770-001"), "Договор № … код …")
+
+        // 2. get_document читает ВСЕ страницы PDF (не только 1-ю!) и возвращает метаданные полей и пагинацию
+        store.createFolder(name: "Договоры", icon: "folder.fill", color: "indigo")
+        let folder = try XCTUnwrap(store.folders.last)
+        let page1Words = Array(repeating: "условие договора аренды жилья ", count: 35).joined()
+        let pdf = try makePDF(pages: [
+            "ДОГОВОР АРЕНДЫ — страница 1. " + page1Words,
+            "СЕКРЕТНОЕ УСЛОВИЕ НА ВТОРОЙ СТРАНИЦЕ: депозит возвращается за 5 дней.",
+        ])
+        store.importData(pdf, preferredName: "Договор 2026.pdf", to: folder)
+        let search = SearchService(store: store, databaseURL: nil, pageImage: { _ in nil })
+        search.reconcile()
+        await search.waitUntilIdle()
+        let docs = await search.documents(ofTypes: DocumentType.allCases)
+        let doc = try XCTUnwrap(docs.first)
+
+        let tools = CloudChatTools(search: search, proposals: nil)
+        var cards: [ChatCard] = []
+        let page2 = await tools.run("get_document", arguments: ["id": .string("d\(doc.id)"), "page_from": 2, "page_to": 2], cards: &cards)
+        XCTAssertEqual(page2["pages_total"]?.int, 2)
+        XCTAssertTrue(page2["text"]?.string?.contains("депозит возвращается за 5 дней") == true, "get_document обязан видеть 2-ю страницу: \(page2)")
+
+        // Проверяем пагинацию по char_offset
+        let chunk1 = await tools.run("get_document", arguments: ["id": .string("d\(doc.id)"), "max_chars": 400], cards: &cards)
+        XCTAssertEqual(chunk1["text_truncated"]?.bool, true)
+        let nextOffset = try XCTUnwrap(chunk1["next_char_offset"]?.int)
+        let chunk2 = await tools.run("get_document", arguments: ["id": .string("d\(doc.id)"), "char_offset": .number(Double(nextOffset)), "max_chars": 2000], cards: &cards)
+        XCTAssertTrue(chunk2["text"]?.string?.contains("депозит возвращается за 5 дней") == true, "пагинация по char_offset должна дочитывать хвост")
     }
 }

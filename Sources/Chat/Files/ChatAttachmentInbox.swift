@@ -204,20 +204,54 @@ final class ChatAttachmentInbox {
 
     // MARK: - Кадр и страницы для модели
 
+    struct RawFilePayload: Sendable, Equatable {
+        let filename: String
+        let mimeType: String
+        let data: Data
+    }
+
     struct AttachmentPages: Sendable {
         let images: [(number: Int, jpeg: Data)]
         let totalPages: Int
         let text: String?
+        let textTruncated: Bool
+        let totalTextChars: Int
+        let textOffset: Int
+        let rawFile: RawFilePayload?
+
+        init(
+            images: [(number: Int, jpeg: Data)],
+            totalPages: Int,
+            text: String?,
+            textTruncated: Bool = false,
+            totalTextChars: Int = 0,
+            textOffset: Int = 0,
+            rawFile: RawFilePayload? = nil
+        ) {
+            self.images = images
+            self.totalPages = totalPages
+            self.text = text
+            self.textTruncated = textTruncated
+            self.totalTextChars = max(totalTextChars, text?.count ?? 0)
+            self.textOffset = textOffset
+            self.rawFile = rawFile
+        }
     }
 
+    /// Максимальный размер нативного офисного файла (input_file / file_data) — 20 МБ
+    nonisolated static let maxNativeFileBytes = 20 * 1024 * 1024
+    nonisolated static let defaultTextLimit = 8000
+
     /// Страницы и текст вложения для модели: фото, до 4 страниц PDF (или указанные `pages`),
-    /// плюс извлечённый текст PDF / текстового файла.
-    func modelPages(_ id: String, pages: [Int]? = nil) async -> AttachmentPages? {
+    /// извлечённый текст PDF / текстового файла с пагинацией по `textOffset`,
+    /// либо нативный файл Office (.docx/.xlsx/.pptx/.csv) для OpenAI `input_file`.
+    func modelPages(_ id: String, pages: [Int]? = nil, textOffset: Int = 0) async -> AttachmentPages? {
         guard let item = item(id) else { return nil }
         let url = item.url
         let type = item.contentType
+        let name = item.name
         return await Task.detached(priority: .userInitiated) {
-            Self.loadPages(of: url, type: type, pages: pages)
+            Self.loadPages(of: url, name: name, type: type, pages: pages, textOffset: textOffset)
         }.value
     }
 
@@ -232,10 +266,17 @@ final class ChatAttachmentInbox {
         }.value
     }
 
-    nonisolated static func loadPages(of url: URL, type: UTType?, pages requested: [Int]? = nil) -> AttachmentPages? {
-        let resolvedType = type ?? UTType(filenameExtension: url.pathExtension.lowercased())
-        guard let resolvedType else { return nil }
-        if resolvedType.conforms(to: .pdf) {
+    nonisolated static func loadPages(
+        of url: URL,
+        name: String? = nil,
+        type: UTType?,
+        pages requested: [Int]? = nil,
+        textOffset: Int = 0
+    ) -> AttachmentPages? {
+        let ext = url.pathExtension.lowercased()
+        let resolvedType = type ?? UTType(filenameExtension: ext)
+        let safeOffset = max(0, textOffset)
+        if resolvedType?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(url: url) else { return nil }
             let total = document.pageCount
             let wanted = Array((requested?.isEmpty == false ? requested! : Array(1...max(1, min(total, CloudChatPages.maxPages))))
@@ -252,29 +293,77 @@ final class ChatAttachmentInbox {
                     textParts.append(total > 1 ? "[Стр. \(number)]\n\(pageText)" : pageText)
                 }
             }
-            // Если PDF больше 4 страниц и запросили без явных номеров — доберём текст остальных страниц до лимита
+            // Если PDF больше 4 страниц и запросили без явных номеров — доберём текст остальных страниц до 30 стр.
             if requested == nil, total > CloudChatPages.maxPages {
-                for number in (CloudChatPages.maxPages + 1)...min(total, 10) {
+                for number in (CloudChatPages.maxPages + 1)...min(total, 30) {
                     if let pageText = document.page(at: number - 1)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !pageText.isEmpty {
                         textParts.append("[Стр. \(number)]\n\(pageText)")
                     }
                 }
             }
             let joined = textParts.joined(separator: "\n\n")
-            let text = joined.isEmpty ? nil : String(joined.prefix(8000))
-            return AttachmentPages(images: images, totalPages: total, text: text)
+            let slice = sliceText(joined, offset: safeOffset, limit: defaultTextLimit)
+            return AttachmentPages(
+                images: images,
+                totalPages: total,
+                text: slice.text,
+                textTruncated: slice.truncated,
+                totalTextChars: joined.count,
+                textOffset: safeOffset
+            )
         }
-        if resolvedType.conforms(to: .image) {
+        if resolvedType?.conforms(to: .image) == true {
             guard let jpeg = downsampled(url).flatMap({ encodeJPEG($0, quality: 0.85) }) else { return nil }
             return AttachmentPages(images: [(1, jpeg)], totalPages: 1, text: nil)
         }
-        if resolvedType.conforms(to: .text) || resolvedType.conforms(to: .json) || resolvedType.conforms(to: .sourceCode),
+        if resolvedType?.conforms(to: .text) == true || resolvedType?.conforms(to: .json) == true || resolvedType?.conforms(to: .sourceCode) == true,
            let data = try? Data(contentsOf: url),
            let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !raw.isEmpty {
-            return AttachmentPages(images: [], totalPages: 1, text: String(raw.prefix(8000)))
+            let slice = sliceText(raw, offset: safeOffset, limit: defaultTextLimit)
+            return AttachmentPages(
+                images: [],
+                totalPages: 1,
+                text: slice.text,
+                textTruncated: slice.truncated,
+                totalTextChars: raw.count,
+                textOffset: safeOffset
+            )
+        }
+        if let mime = nativeInputFileMIME(forExtension: ext),
+           let data = try? Data(contentsOf: url),
+           !data.isEmpty,
+           data.count <= maxNativeFileBytes {
+            let filename = name?.isEmpty == false ? name! : url.lastPathComponent
+            return AttachmentPages(
+                images: [],
+                totalPages: 1,
+                text: nil,
+                rawFile: RawFilePayload(filename: filename, mimeType: mime, data: data)
+            )
         }
         return nil
+    }
+
+    /// Офисные форматы, которые OpenAI Responses API читает нативно через `input_file` (`file_data`)
+    nonisolated static func nativeInputFileMIME(forExtension ext: String) -> String? {
+        switch ext.lowercased() {
+        case "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        case "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        case "csv": "text/csv"
+        default: nil
+        }
+    }
+
+    nonisolated private static func sliceText(_ text: String, offset: Int, limit: Int) -> (text: String?, truncated: Bool) {
+        guard !text.isEmpty else { return (nil, false) }
+        guard offset < text.count else { return (nil, false) }
+        let start = text.index(text.startIndex, offsetBy: offset)
+        let remaining = text[start...]
+        let clipped = String(remaining.prefix(limit))
+        let truncated = offset + clipped.count < text.count
+        return (clipped, truncated)
     }
 
     nonisolated static func jpeg(of url: URL, type: UTType?) -> Data? {

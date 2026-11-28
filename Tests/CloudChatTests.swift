@@ -179,9 +179,10 @@ final class CloudChatTests: XCTestCase {
         let json = try body(0)
         XCTAssertTrue(json["system_instruction"]?["parts"]?.array?.first?["text"]?.string?.hasPrefix(CloudChatPrompt.system) == true)
         let names = Set(json["tools"]?.array?.first?["functionDeclarations"]?.array?.compactMap { $0["name"]?.string } ?? [])
-        // Включая инструменты «Карточек» и просмотр вложений чата (view_attachment)
+        // Включая инструменты «Карточек», просмотр вложений чата, владельца и Progressive Disclosure GenUI-скилл
         XCTAssertEqual(names, ["search_documents", "list_documents", "list_folders", "list_files", "get_document",
                                "view_document", "view_attachment", "list_expiring", "show_cards", "propose_field_fix", "propose_file_actions",
+                               "propose_set_owner", "load_ui_skill", "render_ui",
                                "find_fact_cards", "show_fact_card", "propose_fact_card"])
         let thinking = json["generationConfig"]?["thinkingConfig"]
         XCTAssertEqual(thinking?["includeThoughts"]?.bool, true)
@@ -308,7 +309,7 @@ final class CloudChatTests: XCTestCase {
         XCTAssertEqual(CloudChatReasoning.auto.level(for: .astra, message: "привет"), "low")
         XCTAssertEqual(CloudChatReasoning.deep.level(for: .luna), "high")
         // Чат только облачный (19.11.2026): «iPhone» на поле ввода не выбирают
-        XCTAssertEqual(CloudChatModel.choices(for: .openAI), [.luna, .sol, .astra])
+        XCTAssertEqual(CloudChatModel.choices(for: .openAI), [.luna, .terra, .sol, .astra])
         XCTAssertEqual(CloudChatModel.choices(for: .gemini), [.flash, .flashLite])
 
         StubURLProtocol.reset([Gemini.text("ок")])
@@ -393,6 +394,7 @@ final class CloudChatTests: XCTestCase {
         let tools = try XCTUnwrap(json["tools"]?.array)
         XCTAssertEqual(Set(tools.compactMap { $0["name"]?.string }), ["search_documents", "list_documents", "list_folders", "list_files",
                                                                      "get_document", "view_document", "view_attachment", "list_expiring", "show_cards", "propose_field_fix", "propose_file_actions",
+                                                                     "propose_set_owner", "load_ui_skill", "render_ui",
                                                                      "find_fact_cards", "show_fact_card", "propose_fact_card"])
         for tool in tools {
             XCTAssertEqual(tool["type"]?.string, "function")
@@ -546,7 +548,9 @@ final class CloudChatTests: XCTestCase {
         XCTAssertFalse(CloudChatEngine.isEmptyAnswer(card, genUI: true))
         XCTAssertTrue(CloudChatEngine.isEmptyAnswer(#"{"version":1,"mode":"text","text":" ","state":[],"computed":[],"blocks":[]}"#, genUI: true))
         XCTAssertTrue(CloudChatEngine.isEmptyAnswer("", genUI: false))
-        XCTAssertTrue(CloudChatEngine.isEmptyAnswer("Done", genUI: false), "ответ по-русски без единой буквы кириллицы — пустой")
+        XCTAssertTrue(CloudChatEngine.isEmptyAnswer("   \n ", genUI: false))
+        XCTAssertFalse(CloudChatEngine.isEmptyAnswer("Done", genUI: false), "некириллические ответы («42», даты, e-mail, английский) не считаются пустыми")
+        XCTAssertFalse(CloudChatEngine.isEmptyAnswer("12.03.1990", genUI: false))
         XCTAssertFalse(CloudChatEngine.isEmptyAnswer("Готово", genUI: false))
     }
 
@@ -570,8 +574,16 @@ final class CloudChatTests: XCTestCase {
         let reply = try await engine(.luna).respond(to: "привет")
         XCTAssertEqual(reply.text, "ок")
         XCTAssertNotNil(instructions(try body(0)))
-        XCTAssertTrue(try body(1)["instructions"]?.string?.hasPrefix(CloudChatPrompt.system) == true, "повтор — прежней инструкцией")
-        XCTAssertEqual(conversation(try body(1)).map { $0["type"]?.string ?? $0["role"]?.string }, ["configuration_update", "user"])
+        // Без prompt_cache_breakpoint системный промпт остаётся в input[0] (role: developer) без breakpoint,
+        // а НЕ переносится в top-level instructions (на GPT-6.2+ они не кэшируются).
+        let second = try body(1)
+        XCTAssertNil(second["instructions"], "не переходим на некэшируемый top-level instructions")
+        let dev = try XCTUnwrap(second["input"]?.array?.first)
+        XCTAssertEqual(dev["role"]?.string, "developer")
+        let blocks = try XCTUnwrap(dev["content"]?.array)
+        XCTAssertTrue(blocks.allSatisfy { $0["prompt_cache_breakpoint"] == nil }, "отметки кэша сняты")
+        XCTAssertTrue(instructions(second)?.hasPrefix(CloudChatPrompt.system) == true, "инструкция сохранена")
+        XCTAssertEqual(conversation(second).map { $0["type"]?.string ?? $0["role"]?.string }, ["configuration_update", "user"])
     }
 
     func testOpenAIStreamErrorsMapToCauses() async throws {

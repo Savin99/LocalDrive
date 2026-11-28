@@ -138,36 +138,47 @@ final class GenUIChatTests: XCTestCase {
         XCTAssertFalse(instructions.contains("show_cards"))
     }
 
-    // MARK: - Сессия
+    // MARK: - Сессия (Progressive Disclosure GenUI Skill: load_ui_skill + render_ui)
+
+    private static func toolCall(_ name: String, _ args: CloudJSON, callID: String = "call_1") -> StubURLProtocol.Reply {
+        let rawArgs = String(data: args.data, encoding: .utf8) ?? "{}"
+        let call: CloudJSON = ["id": .string("fc_\(callID)"), "type": "function_call", "status": "completed",
+                               "call_id": .string(callID), "name": .string(name), "arguments": .string(rawArgs)]
+        return StubURLProtocol.Reply(status: 200, body: Interface.lines([
+            ["type": "response.output_item.done", "output_index": 0, "item": call],
+            ["type": "response.completed", "response": ["id": "resp_c", "status": "completed", "output": [call]]],
+        ]), headers: Interface.stream)
+    }
 
     func testInterfaceAnswerStreamsIntoMessage() async throws {
         let (chat, search) = session()
         let id = try await indexPassport(search)
-        let answer = #"{"version":1,"mode":"mixed","text":"Вот паспорт и сколько у вас документов:","state":[],"computed":[],"blocks":["#
+        let spec = #"{"version":1,"mode":"mixed","text":"","state":[],"computed":[],"blocks":["#
             + #"{"id":"card","type":"app_card","visible_if":null,"card":{"kind":"fields","document_id":"d\#(id)","document_ids":null,"keys":["full_name"],"page":null}},"#
             + #"{"id":"total","type":"metric","visible_if":null,"label":"Документов","value":null,"format":"integer","unit":null,"caption":null,"trend":null,"source":{"kind":"documents","types":null,"categories":null,"folder_id":null,"owner":null,"query":null,"columns":null},"aggregate":{"op":"count","column":null}}]}"#
-        let split = try XCTUnwrap(answer.range(of: #""page":null}},"#)).upperBound.utf16Offset(in: answer)
-        StubURLProtocol.reset([Interface.stalling(answer, split: split, delay: 0.6)])
-        // Без вида документа в вопросе: быстрый путь правил не сработает
+        StubURLProtocol.reset([
+            Self.toolCall("load_ui_skill", ["topics": ["dashboard"]], callID: "call_skill"),
+            Self.toolCall("render_ui", ["spec_json": .string(spec)], callID: "call_ui"),
+            Interface.answer("Вот паспорт и сколько у вас документов [[d\(id)]]:"),
+        ])
         chat.send("сколько у меня документов")
-
-        // Первый блок закрыт — уже виден, пока поток стоит
-        for _ in 0..<300 where chat.messages.last?.genui?.blocks.isEmpty != false { try await Task.sleep(for: .milliseconds(10)) }
-        let streaming = try XCTUnwrap(chat.messages.last)
-        XCTAssertTrue(streaming.isPending)
-        XCTAssertEqual(streaming.genui?.blocks.map(\.id), ["card"])
-        XCTAssertEqual(streaming.text, "Вот паспорт и сколько у вас документов:")
 
         try await finish(chat)
         let message = try XCTUnwrap(chat.messages.last)
         let genui = try XCTUnwrap(message.genui)
         XCTAssertEqual(genui.phase, .finished)
         XCTAssertEqual(genui.blocks.map(\.id), ["card", "total"])
-        XCTAssertEqual(genui.mode, .mixed)
         XCTAssertTrue(genui.issues.isEmpty, "\(genui.issues)")
         XCTAssertNotNil(message.genuiPerformer)
         XCTAssertEqual(message.text, "Вот паспорт и сколько у вас документов:")
+        XCTAssertEqual(message.sources, [id], "ссылка [[dN]] превращается в кликабельный источник")
         XCTAssertNil(message.notice)
+
+        // Запрос в OpenAI идёт без принудительного ~22k text.format: json_schema
+        let firstReq = try body(0)
+        XCTAssertNil(firstReq["text"]?["format"], "обычный ход не навязывает строгий JSON-конверт")
+        let skillOutput = try XCTUnwrap(body(1)["input"]?.array?.last { $0["type"]?.string == "function_call_output" }?["output"]?.string)
+        XCTAssertTrue(skillOutput.contains("GenUI DSL"), "load_ui_skill вернул справку DSL по требованию")
     }
 
     func testPerformerActions() async throws {
@@ -178,8 +189,11 @@ final class GenUIChatTests: XCTestCase {
             send: { sent.append($0) }, open: { _ in }, copy: { _, _ in true },
             remind: { _, _ in "Напомню" }, confirm: { _ in false }
         ))
-        let answer = #"{"version":1,"mode":"ui","text":"","state":[{"name":"days","value":10}],"computed":[],"blocks":[{"id":"days","type":"slider","visible_if":null,"label":"Дней","bind":"days","min":1,"max":60,"step":1,"format":"integer"}]}"#
-        StubURLProtocol.reset([Interface.answer(answer)])
+        let spec = #"{"version":1,"mode":"ui","text":"","state":[{"name":"days","value":10}],"computed":[],"blocks":[{"id":"days","type":"slider","visible_if":null,"label":"Дней","bind":"days","min":1,"max":60,"step":1,"format":"integer"}]}"#
+        StubURLProtocol.reset([
+            Self.toolCall("render_ui", ["spec_json": .string(spec)], callID: "call_ui"),
+            Interface.answer("Подвигайте ползунок:"),
+        ])
         chat.send("сравни мои документы")
         try await finish(chat)
         let message = try XCTUnwrap(chat.messages.last)
@@ -201,7 +215,7 @@ final class GenUIChatTests: XCTestCase {
         let refused = await performer.perform(.remind(documentID: id), block: "b", state: state.snapshot())
         XCTAssertNotEqual(refused, .done("Напомню"), "без подтверждения напоминания нет")
 
-        // Перестройка блока: модель присылает блок с тем же id
+        // Перестройка блока: модель присылает блок с тем же id в строгом режиме
         let rebuilt = #"{"version":1,"mode":"ui","text":"","state":[],"computed":[],"blocks":[{"id":"days","type":"slider","visible_if":null,"label":"Ночей","bind":"days","min":1,"max":30,"step":1,"format":"integer"}]}"#
         StubURLProtocol.reset([Interface.answer(rebuilt)])
         let outcome = await performer.perform(.regenerate(blockID: "days", instruction: "в ночах"), block: "days", state: state.snapshot())

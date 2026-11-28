@@ -605,6 +605,23 @@ final class SearchIndexStore {
         ) { $0.text(0) }.joined(separator: "\n")
     }
 
+    /// Текст документа постранично (страницы от 1 по порядку) — для пагинации чтения агентом
+    func documentPages(documentID: Int64) throws -> [(page: Int, text: String)] {
+        let rows = try db.query(
+            "SELECT page, text FROM chunk WHERE document_id = ? AND page > 0 ORDER BY page, id",
+            [documentID]
+        ) { ($0.int(0), $0.text(1)) }
+        var result: [(page: Int, text: String)] = []
+        for (page, text) in rows {
+            if let last = result.indices.last, result[last].page == page {
+                result[last].text += "\n" + text
+            } else {
+                result.append((page: page, text: text))
+            }
+        }
+        return result
+    }
+
     /// Текст страницы от Vision — им подтверждаются значения модели
     func pageText(documentID: Int64, page: Int = 1) throws -> String {
         try db.query(

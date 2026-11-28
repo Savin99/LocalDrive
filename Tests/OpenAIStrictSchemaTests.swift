@@ -33,6 +33,45 @@ final class OpenAIStrictSchemaTests: XCTestCase {
         XCTAssertFalse(failure!.pausesQueue, "отказ в одном запросе не останавливает распознавание")
     }
 
+    func testAllOpenAIToolSchemasUseAnyOfForNullableEnumsArraysAndObjects() throws {
+        let tools = try XCTUnwrap(OpenAIChatDialect.tools.array)
+        XCTAssertFalse(tools.isEmpty)
+        var offenders: [String] = []
+
+        func walk(_ node: CloudJSON, _ path: String) {
+            if let obj = node.object {
+                if let types = obj["type"]?.array?.compactMap(\.string), types.contains("null") {
+                    if types.contains("array") || types.contains("object") {
+                        offenders.append("nullable array/object union at \(path)")
+                    }
+                    if obj["enum"] != nil {
+                        offenders.append("nullable enum without anyOf at \(path)")
+                    }
+                }
+                for (key, value) in obj {
+                    walk(value, "\(path)/\(key)")
+                }
+            } else if let arr = node.array {
+                for (index, value) in arr.enumerated() {
+                    walk(value, "\(path)[\(index)]")
+                }
+            }
+        }
+
+        for tool in tools {
+            let name = tool["name"]?.string ?? "?"
+            walk(try XCTUnwrap(tool["parameters"]), name)
+        }
+        XCTAssertEqual(offenders, [], "все опциональные enum/array/object в инструментах должны идти через anyOf с null")
+
+        // Явно проверяем list_documents.type: раньше он был {"type":["string","null"],"enum":[...]} без null в enum
+        let listDocs = try XCTUnwrap(tools.first { $0["name"]?.string == "list_documents" }?["parameters"])
+        let typeProp = try XCTUnwrap(listDocs["properties"]?["type"])
+        let branches = try XCTUnwrap(typeProp["anyOf"]?.array, "list_documents.type должен использовать anyOf")
+        XCTAssertTrue(branches.contains { $0["type"]?.string == "null" })
+        XCTAssertTrue(branches.contains { $0["type"]?.string == "string" && $0["enum"] != nil })
+    }
+
     func testRejectedSchemaFallsBackToPlainAnswer() throws {
         let body = Data(#"{"error": {"message": "Invalid schema for response_format 'genui_answer'. Please ensure it is a valid JSON Schema.", "param": "text.format.schema", "code": "invalid_json_schema"}}"#.utf8)
         let relaxed = try XCTUnwrap(OpenAIChatDialect().relaxing(CloudChatOptions(), status: 400, body: body))

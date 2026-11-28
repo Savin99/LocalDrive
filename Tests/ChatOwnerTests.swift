@@ -142,7 +142,14 @@ final class ChatOwnerTests: XCTestCase {
         search.cloud.useSessionKey("k")
         search.cloud.setChatEnabled(true)
         search.owner.set(fullName: "Савин Илья Андреевич")
-        StubURLProtocol.reset()
+        let msg: CloudJSON = ["id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                              "content": [["type": "output_text", "text": "Вот ваш паспорт.", "annotations": []]]]
+        let ok = StubURLProtocol.Reply(
+            status: 200,
+            body: Data(("data: " + String(data: (["type": "response.completed", "response": ["id": "resp_1", "status": "completed", "output": [msg]]] as CloudJSON).data, encoding: .utf8)! + "\n\n").utf8),
+            headers: ["Content-Type": "text/event-stream"]
+        )
+        StubURLProtocol.reset([ok])
         let session = ChatSession(search: search, cloudSession: StubURLProtocol.session())
         session.send("мой паспорт")
         try await finish(session)
@@ -165,7 +172,8 @@ final class ChatOwnerTests: XCTestCase {
     func testCloudInstructionNamesOwnerOrForbidsGuessing() {
         XCTAssertTrue(CloudChatEngine.system("", owner: "Савин И. А.").contains("Владелец хранилища: Савин И. А."))
         XCTAssertTrue(CloudChatEngine.system("", owner: nil).contains("не угадывай"))
-        XCTAssertTrue(CloudChatPrompt.system.contains("серию и номер тоже"), "карточка полей — со всеми полями")
+        XCTAssertTrue(CloudChatPrompt.system.contains("series_number"), "карточка полей — со всеми полями")
+        XCTAssertTrue(CloudChatPrompt.system.contains("department_code"))
         XCTAssertTrue(CloudChatGenUI.system.contains("series_number"))
     }
 
@@ -231,12 +239,14 @@ final class ChatOwnerTests: XCTestCase {
         let jpeg = try XCTUnwrap(Data(base64Encoded: String(image.dropFirst("data:image/jpeg;base64,".count))))
         let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg as CFData, nil))
         let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
-        XCTAssertEqual(max(frame.width, frame.height), 1600, "длинная сторона — 1600 px")
+        XCTAssertEqual(max(frame.width, frame.height), 2048, "длинная сторона — 2048 px для чёткого чтения штампов")
 
+        // OpenAI Responses API требует append-only префикс (`keep-prefix-unchanged`):
+        // ранее отправленный кадр не переписывается на следующем ходе, чтобы не сбрасывать кэш и reasoning
         _ = try await engine.respond(to: "спасибо")
-        let third = String(data: try XCTUnwrap(StubURLProtocol.requests[2].httpBody), encoding: .utf8) ?? ""
-        XCTAssertFalse(third.contains("data:image/jpeg"), "страницы второй раз не уходят")
-        XCTAssertTrue(third.contains("уже показаны"))
+        let thirdJSON = try XCTUnwrap(CloudJSON.parse(XCTUnwrap(StubURLProtocol.requests[2].httpBody)))
+        let thirdOutput = try XCTUnwrap(thirdJSON["input"]?.array?.first { $0["type"]?.string == "function_call_output" }?["output"]?.array)
+        XCTAssertTrue(thirdOutput.contains { $0["type"]?.string == "input_image" }, "история OpenAI остаётся строго append-only")
     }
 
     func testViewDocumentOnGeminiAddsInlineParts() async throws {

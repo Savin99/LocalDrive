@@ -27,6 +27,8 @@ final class GenUIChatPerformer: GenUIActionPerformer {
         var regenerate: @MainActor (_ block: JSONValue, _ instruction: String?, _ state: GenUIStateSnapshot) async -> JSONValue?
         /// Предложение файловых действий: карточка из FileProposalBuilder
         var proposal: @MainActor (JSONValue) throws -> ChatCard
+        /// Записать пользовательское действие интерфейса в append-only журнал агента
+        var onEvent: (@MainActor (String) -> Void)? = nil
     }
 
     private let search: SearchService
@@ -65,19 +67,23 @@ final class GenUIChatPerformer: GenUIActionPerformer {
             hooks.open(document)
             return .done(nil)
         case .showFields(let id, let keys):
-            guard await document(id) != nil else { return .failed("Документ недоступен") }
+            guard let doc = await document(id) else { return .failed("Документ недоступен") }
             await target.addCard(.fields(documentID: id, keys: keys.isEmpty ? FieldKey.order : keys))
+            target.onEvent?("Пользователь открыл карточку полей документа \(ChatCard.encodeID(id)) («\(doc.title)»)")
             return .done(nil)
         case .copyField(let id, let key):
             guard let document = await document(id), let field = document.field(key) else { return .failed("Поля нет") }
-            return await hooks.copy(document, field) ? .done("Скопировано") : .failed("Не подтверждено")
+            let ok = await hooks.copy(document, field)
+            if ok { target.onEvent?("Пользователь скопировал поле «\(FieldKey.title(key))» документа \(ChatCard.encodeID(id))") }
+            return ok ? .done("Скопировано") : .failed("Не подтверждено")
         case .openFolder(let id):
             // Переход в папку из чата экран пока не умеет — её документы
             // показываются карточкой под ответом
-            guard search.searchableFolders.contains(where: { $0.id == id }) else { return .failed("Папка недоступна") }
+            guard let folder = search.searchableFolders.first(where: { $0.id == id }) else { return .failed("Папка недоступна") }
             let documents = await search.documents(ofTypes: DocumentType.allCases).filter { $0.folderID == id }.map(\.id)
             guard !documents.isEmpty else { return .done("В папке нет распознанных документов") }
             await target.addCard(.fileList(documentIDs: Array(documents.prefix(12))))
+            target.onEvent?("Пользователь открыл список документов папки «\(folder.name)»")
             return .done(nil)
         case .remind(let id):
             guard let document = await document(id) else { return .failed("Документ недоступен") }
@@ -86,7 +92,9 @@ final class GenUIChatPerformer: GenUIActionPerformer {
             let validity = DocumentValidity.of(type: document.type, fields: values, validUntil: until)
             guard validity.date != nil else { return .failed("У документа нет срока") }
             guard await hooks.confirm("Напомнить о сроке «\(document.title)»?") else { return .done(nil) }
-            return .done(await hooks.remind(document, validity))
+            let outcome = await hooks.remind(document, validity)
+            target.onEvent?("Пользователь создал напоминание о сроке документа \(ChatCard.encodeID(id)): \(outcome)")
+            return .done(outcome)
         case .proposeFileActions(let arguments):
             do {
                 await target.addCard(try target.proposal(arguments))

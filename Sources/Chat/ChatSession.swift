@@ -154,6 +154,8 @@ final class ChatSession {
         var genui: GenUIMessageModel?
         /// Действия его кнопок и форм
         var genuiPerformer: GenUIChatPerformer?
+        /// Документы-источники ответа (из цитат `[[d12]]` и открытых агентом документов)
+        var sources: [Int64] = []
         /// Чип «Запомнить: это я — Савин И. А.»
         var ownerSuggestion: OwnerSuggestion?
         /// Что чат делал, пока отвечал: понял, перебрал людей, открыл
@@ -287,9 +289,10 @@ final class ChatSession {
         cloudTask = Task {
             let steps = self.stepSink(for: pending.id)
             defer { self.finishSteps(of: pending.id) }
-            // Кто владелец и чей «мой паспорт» — правила, когда владелец ещё не задан
-            // или человек представляется («я Илья»)
-            if documentID == nil, attachments.isEmpty, let local = await self.ownerAnswer(trimmed, context: context) {
+            // В офлайн-режиме (без облака) работают локальные правила для владельца,
+            // файловых команд, карточек, правок полей и вопросов по вложениям. С облаком
+            // всё это решает сам агент, видя полный контекст и историю переписки.
+            if configuration == nil, documentID == nil, attachments.isEmpty, let local = await self.ownerAnswer(trimmed, context: context) {
                 await self.show(local, pending: pending.id, question: trimmed, configuration: configuration)
                 return
             }
@@ -506,6 +509,7 @@ final class ChatSession {
     /// «Запомнить: это я» — владелец хранится на iPhone, чип убирается
     func rememberOwner(_ suggestion: OwnerSuggestion) {
         search.owner.set(fullName: suggestion.fullName)
+        cloudEngine?.recordDecision("Пользователь подтвердил владельца хранилища: \(suggestion.fullName)")
         for index in messages.indices where messages[index].ownerSuggestion != nil {
             messages[index].ownerSuggestion = nil
         }
@@ -681,16 +685,25 @@ final class ChatSession {
             var notice: String?
             if let configuration {
                 steps(.think, "Показываю облаку · \(configuration.model.chip)")
+                // Даём локальному OCR закончить разбор фото-вложений, чтобы облако
+                // получило и чёткую картинку, и распознанный на устройстве текст.
+                if items.count <= 4 { await reading.value }
                 var prepared: [CloudChatAttachment] = []
                 var unsupported: [ChatAttachment] = []
                 for item in items {
-                    if let loaded = await inbox.modelPages(item.id), (!loaded.images.isEmpty || loaded.text != nil) {
+                    if let loaded = await inbox.modelPages(item.id),
+                       (!loaded.images.isEmpty || loaded.text != nil || loaded.rawFile != nil) {
+                        let ocr = loaded.text == nil ? self.attachmentReadings[item.id]?.text : nil
                         prepared.append(CloudChatAttachment(
                             id: item.id,
                             name: item.name,
                             pages: loaded.images.map(\.jpeg),
                             totalPages: loaded.totalPages,
-                            extractedText: loaded.text
+                            extractedText: loaded.text,
+                            textTruncated: loaded.textTruncated,
+                            totalTextChars: loaded.totalTextChars,
+                            rawFile: loaded.rawFile,
+                            localOCRText: ocr
                         ))
                     } else {
                         unsupported.append(item)
@@ -984,17 +997,44 @@ final class ChatSession {
                 ? messages[index].cards
                 : await ChatCardResolver(search: search, facts: facts).resolve(reply.cards)
             guard let index = messages.firstIndex(where: { $0.id == pending }) else { return (true, nil) }
-            // Ответ интерфейсом: JSON проверяется целиком. Ход, кончившийся
-            // одними карточками, интерфейса не показывает
+            // Ответ интерфейсом: либо из потокового строгого JSON (interface.feed),
+            // либо из Progressive Disclosure инструмента `render_ui` (reply.genUI).
             interface.feed?.finish()
-            // Интерфейс без текста и блоков — пустой пузырь: его не показываем
             let feedModel = interface.feed?.hasContent == true ? interface.feed?.model : nil
-            let model = feedModel.flatMap { $0.blocks.isEmpty && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            let streamedModel = feedModel.flatMap { $0.blocks.isEmpty && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            let model: GenUIMessageModel?
+            if let streamedModel {
+                model = streamedModel
+            } else if let skillDoc = reply.genUI {
+                if let existing = messages[index].genui {
+                    model = existing
+                } else {
+                    let built = GenUIMessageModel(document: skillDoc)
+                    messages[index].genuiPerformer = performer(for: built, message: pending)
+                    model = built
+                }
+            } else {
+                model = nil
+            }
             messages[index].genui = model
             if model == nil { messages[index].genuiPerformer = nil }
-            let answer = model?.text ?? (interface.isGenUI ? "" : reply.text)
+            let answer: String
+            if interface.isGenUI {
+                answer = model?.text ?? ""
+            } else {
+                answer = reply.text
+            }
             messages[index].text = answer.isEmpty && cards.isEmpty && model == nil ? "Не нашёл, что ответить — уточните вопрос." : answer
             messages[index].cards = cards
+            messages[index].sources = reply.sources
+            if let owner = reply.ownerSuggestion {
+                messages[index].ownerSuggestion = owner
+            }
+            if let reason = reply.incompleteReason, messages[index].notice == nil {
+                messages[index].notice = reason == "max_output_tokens"
+                    ? "Ответ достиг лимита длины — попросите продолжить"
+                    : "Ответ получился неполным"
+            }
             messages[index].thoughts = reply.thoughts
             messages[index].thinkingSeconds = reply.thinkingSeconds
             messages[index].isPending = false
@@ -1087,6 +1127,9 @@ final class ChatSession {
                 // Строгая схема шлёт null вместо пропуска — FileProposalBuilder ждёт пропуск
                 let data = (try? JSONEncoder().encode(arguments)) ?? Data()
                 return try proposals(CloudJSON.parse(data)?.withoutNulls.data ?? data)
+            },
+            onEvent: { [weak self] note in
+                self?.cloudEngine?.recordDecision(note)
             }
         ))
     }
@@ -1178,7 +1221,14 @@ final class ChatSession {
                         let feed = self.interfaceFeed(interface, engine: engine, pending: pending, index: index)
                         feed.feed(delta)
                         self.messages[index].text = feed.model.text
-                    case .tool: interface.newRound = true
+                    case .tool, .newResponse:
+                        interface.newRound = true
+                    case .genUI(let document):
+                        let built = GenUIMessageModel(document: document)
+                        self.messages[index].genui = built
+                        self.messages[index].genuiPerformer = self.performer(for: built, message: pending)
+                    case .ownerSuggestion(let suggestion):
+                        self.messages[index].ownerSuggestion = suggestion
                     case .step(let kind, let text): self.stepSink(for: pending)(kind, text)
                     case .cards(let cards):
                         // Карточки — сразу, до текста ответа. Подставляется весь

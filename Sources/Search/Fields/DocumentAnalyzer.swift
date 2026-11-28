@@ -49,9 +49,9 @@ enum FieldKey {
         }
     }
 
-    /// Номер документа в карточке закрыт маской, пока его не откроют касанием
+    /// Номер документа и код подразделения в карточке закрыты маской, пока их не откроют касанием
     static func isSensitive(_ key: String) -> Bool {
-        key == seriesNumber
+        key == seriesNumber || key == departmentCode
     }
 }
 

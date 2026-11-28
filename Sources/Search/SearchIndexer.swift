@@ -741,8 +741,13 @@ actor SearchIndexer {
 
     func documentText(documentID: Int64, in allowed: Set<UUID>) -> String? {
         guard !documents(ids: [documentID], in: allowed).isEmpty else { return nil }
-        let text = (try? openStore()?.pageText(documentID: documentID)) ?? nil
+        let text = (try? openStore()?.documentText(documentID: documentID)) ?? nil
         return text?.isEmpty == false ? text : nil
+    }
+
+    func documentPages(documentID: Int64, in allowed: Set<UUID>) -> [(page: Int, text: String)] {
+        guard !documents(ids: [documentID], in: allowed).isEmpty else { return [] }
+        return (try? openStore()?.documentPages(documentID: documentID)) ?? []
     }
 
     func setManualField(documentID: Int64, key: String, value: String, in allowed: Set<UUID>) {

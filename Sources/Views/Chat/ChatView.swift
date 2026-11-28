@@ -522,9 +522,15 @@ private struct MessageRow: View {
     /// Документы-источники, которых в ответе ещё не видно: показанное
     /// карточкой, списком или кнопкой не повторяется
     private var sources: [Int64] {
-        guard let genui = message.genui, !message.isPending, !ChatSources.asks(in: genui.blocks) else { return [] }
-        let shown = ChatSources.shown(in: genui.blocks).union(message.cards.flatMap(\.card.documentIDs))
-        return genui.sources.filter { !shown.contains($0) }
+        guard !message.isPending else { return [] }
+        let blocks = message.genui?.blocks ?? []
+        if !blocks.isEmpty, ChatSources.asks(in: blocks) { return [] }
+        let shown = ChatSources.shown(in: blocks).union(message.cards.flatMap(\.card.documentIDs))
+        var merged: [Int64] = []
+        for id in message.sources + (message.genui?.sources ?? []) where !shown.contains(id) && !merged.contains(id) {
+            merged.append(id)
+        }
+        return Array(merged.prefix(3))
     }
 
     /// Источники с файлами и папками — из базы; скрытая папка сюда не попадёт
@@ -577,25 +583,25 @@ private struct MessageRow: View {
                 if !message.thoughts.isEmpty || thinking {
                     ReasoningBlock(text: message.thoughts, seconds: message.thinkingSeconds, startedAt: message.startedAt, isLive: thinking)
                 }
+                if message.isPending, message.text.isEmpty, message.cards.isEmpty, message.genui == nil, message.startedAt == nil, message.steps.isEmpty {
+                    TypingIndicator()
+                }
+                if !message.text.isEmpty, message.genui == nil || message.text != message.genui?.text {
+                    // Ответ без пузыря: живой Markdown прямо на странице
+                    ChatMarkdownText(text: message.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("chatAssistantMessage")
+                }
                 if let genui = message.genui {
-                    // Ответ интерфейсом: текст, состояние и блоки — по мере прихода
+                    // Интерактивный GenUI-виджет (из `render_ui` или строгого JSON-потока)
+                    let showsGenUIText = message.text.isEmpty || message.text == genui.text
                     GenUIMessageView(model: genui, environment: GenUIEnvironment(
                         dataProvider: GenUIIndexDataProvider(search: search),
                         actionPerformer: message.genuiPerformer,
                         appCard: { card in AnyView(GenUIAppCardView(card: card)) },
                         fileRow: { id, title, secondary in AnyView(ChatFileRowLoader(documentID: id, title: title, secondary: secondary)) }
-                    ))
+                    ), showsText: showsGenUIText)
                     .accessibilityIdentifier("chatInterface")
-                } else if message.isPending, message.text.isEmpty, message.cards.isEmpty, message.startedAt == nil, message.steps.isEmpty {
-                    TypingIndicator()
-                } else if !message.text.isEmpty {
-                    // Ответ без пузыря: текст прямо на странице; у облака он
-                    // приходит по частям, пока идёт ответ
-                    Text(message.text)
-                        .font(.body)
-                        .foregroundStyle(Theme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityIdentifier("chatAssistantMessage")
                 }
                 // Карточки облака приходят до текста ответа — показываем сразу
                 ForEach(message.cards) { card in
@@ -629,6 +635,101 @@ private struct MessageRow: View {
                 let found = sources.isEmpty ? [] : await ChatSources.documents(sources, search: search)
                 withAnimation(.snappy(duration: 0.2)) { sourceDocuments = found }
             }
+            }
+        }
+    }
+}
+
+/// Чистый рендерер Markdown в ответах чата: заголовки (`##`/`###`), маркированные
+/// и нумерованные списки, абзацы и встроенная разметка (`**жирный**`, `*курсив*`, `` `код` ``).
+/// Ссылки намеренно неактивны (`GenUIRichText.attributed`).
+private struct ChatMarkdownText: View {
+    let text: String
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case bullet(String)
+        case numbered(prefix: String, text: String)
+        case paragraph(String)
+    }
+
+    private var blocks: [Block] {
+        var result: [Block] = []
+        var paragraphLines: [String] = []
+        func flushParagraph() {
+            let joined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty { result.append(.paragraph(joined)) }
+            paragraphLines.removeAll()
+        }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                result.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                result.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                result.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("• ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                result.append(.bullet(String(trimmed.dropFirst(2))))
+            } else if let dot = trimmed.firstIndex(of: "."),
+                      dot > trimmed.startIndex,
+                      trimmed[..<dot].allSatisfy(\.isNumber),
+                      trimmed.index(after: dot) < trimmed.endIndex,
+                      trimmed[trimmed.index(after: dot)] == " " {
+                flushParagraph()
+                let num = String(trimmed[...dot])
+                let rest = String(trimmed[trimmed.index(dot, offsetBy: 2)...])
+                result.append(.numbered(prefix: num, text: rest))
+            } else {
+                paragraphLines.append(rawLine)
+            }
+        }
+        flushParagraph()
+        return result
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let content):
+                    GenUIRichText(text: content)
+                        .font(level <= 1 ? .title3.weight(.semibold) : (level == 2 ? .headline : .subheadline.weight(.semibold)))
+                        .foregroundStyle(Theme.ink)
+                        .padding(.top, 4)
+                case .bullet(let content):
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        GenUIRichText(text: content)
+                            .font(.body)
+                            .foregroundStyle(Theme.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                case .numbered(let prefix, let content):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(prefix)
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        GenUIRichText(text: content)
+                            .font(.body)
+                            .foregroundStyle(Theme.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                case .paragraph(let content):
+                    GenUIRichText(text: content)
+                        .font(.body)
+                        .foregroundStyle(Theme.ink)
+                }
             }
         }
     }

@@ -342,7 +342,11 @@ final class SearchService {
     /// из кэша. Модели на iPhone — короткая: у неё мало контекста
     func chatDocumentIndex(limit: Int = 200, details: Bool = false) async -> String {
         let folders = Dictionary(uniqueKeysWithValues: searchableFolders.map { ($0.id, $0) })
-        let documents = await documents(ofTypes: DocumentType.allCases).sorted { $0.id < $1.id }.prefix(limit)
+        let allSorted = await documents(ofTypes: DocumentType.allCases).sorted { $0.id < $1.id }
+        // При переполнении берём самые новые `limit` документов (сохраняя стабильный порядок id внутри среза),
+        // чтобы свежесохранённые документы не исчезали бесследно из описи.
+        let truncated = allSorted.count > limit
+        let documents = truncated ? Array(allSorted.suffix(limit)) : allSorted
         let ids = documents.map(\.id)
         let fields = await fields(for: ids)
         let metadata = await metadata(for: ids)
@@ -361,7 +365,7 @@ final class SearchService {
             guard let name = fields[document.id]?.first(where: { $0.key == FieldKey.fullName })?.value, !name.isEmpty else { continue }
             mainPassports[document.folderID, default: []].append((document.id, name))
         }
-        return documents.compactMap { document -> String? in
+        var lines: [String] = documents.compactMap { document -> String? in
             guard let folder = folders[document.folderID] else { return nil }
             var owner = fields[document.id]?.first { $0.key == FieldKey.fullName }?.value ?? ""
             var spread: String?
@@ -369,7 +373,7 @@ final class SearchService {
                 let candidates = mainPassports[document.folderID] ?? []
                 if candidates.count == 1, let main = candidates.first {
                     owner = main.owner
-                    spread = "разворот паспорта \(ChatCard.encodeID(main.id)), не отдельный паспорт"
+                    spread = "предположительно разворот паспорта \(ChatCard.encodeID(main.id)), не отдельный паспорт"
                 } else {
                     spread = "разворот паспорта РФ, не отдельный паспорт"
                 }
@@ -397,7 +401,11 @@ final class SearchService {
             if let spread { line += " · " + spread }
             if details { line += Self.details(values, meta).map { " · " + $0 }.joined() }
             return line
-        }.joined(separator: "\n")
+        }
+        if truncated {
+            lines.append("… показано \(lines.count) из \(allSorted.count) документов (самые новые; остальные ищи через search_documents или list_documents)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Поля и сведения для подробной описи. Серии, номера, коды подразделения
@@ -439,12 +447,17 @@ final class SearchService {
     /// Папки для облака: id, путь и сколько файлов. Перенос и «разложи» берут
     /// id отсюда — без отдельного раунда list_folders. Скрытых папок нет
     func chatFolderIndex(limit: Int = 60) -> String {
-        searchableFolders.prefix(limit).map { folder in
+        let all = searchableFolders
+        var lines = all.prefix(limit).map { folder in
             "\(folder.id.uuidString) · \(Self.withoutNumbers(path(of: folder))) · \(files(in: folder).count)"
-        }.joined(separator: "\n")
+        }
+        if all.count > limit {
+            lines.append("… показано \(limit) из \(all.count) папок (остальные — через list_folders)")
+        }
+        return lines.joined(separator: "\n")
     }
 
-    /// 65 000 — разряды пробелом: четыре цифры подряд опись закрыла бы как номер
+    /// 65 000 — разряды пробелом: длинные слитные цифры без контекста опись закрывает как номер
     private static func grouped(_ number: Double) -> String {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
@@ -454,13 +467,38 @@ final class SearchService {
         return formatter.string(from: NSNumber(value: number)) ?? String(number)
     }
 
-    private static func withoutNumbers(_ text: String) -> String {
-        text.replacingOccurrences(of: #"\d{4,}"#, with: "…", options: .regularExpression)
+    /// Умная маска цифр для описи и сводок: закрывает номера документов, договоров,
+    /// коды подразделений (770-001) и длинные числа (5+ цифр), но СОХРАНЯЕТ годы
+    /// (1900–2099) и даты («Налоги 2026», «01.03.2025»), чтобы не стирать смысл названий.
+    nonisolated static func withoutNumbers(_ text: String) -> String {
+        // 1. Код подразделения вида 770-001
+        var result = text.replacingOccurrences(of: #"(?<!\d)\d{3}-\d{3}(?!\d)"#, with: "…", options: .regularExpression)
+        // 2. Длинные последовательности цифр (5+ подряд) — номера договоров, паспортов, счетов
+        result = result.replacingOccurrences(of: #"\d{5,}"#, with: "…", options: .regularExpression)
+        // 3. Ровно 4 цифры подряд: сохраняем, только если это календарный год 1900…2099
+        guard let regex = try? NSRegularExpression(pattern: #"(?<!\d)\d{4}(?!\d)"#) else { return result }
+        let ns = result as NSString
+        let matches = regex.matches(in: result, range: NSRange(location: 0, length: ns.length))
+        for match in matches.reversed() {
+            let token = ns.substring(with: match.range)
+            if let value = Int(token), (1900...2099).contains(value) {
+                continue
+            }
+            if let range = Range(match.range, in: result) {
+                result.replaceSubrange(range, with: "…")
+            }
+        }
+        return result
     }
 
-    /// Текст первой страницы документа из индекса — для облачного чата
+    /// Весь текст документа из индекса — для облачного чата
     func documentText(id: Int64) async -> String? {
         await indexer.documentText(documentID: id, in: allowedFolderIDs)
+    }
+
+    /// Постраничный текст документа из индекса — для пагинации чтения агентом
+    func documentPages(id: Int64) async -> [(page: Int, text: String)] {
+        await indexer.documentPages(documentID: id, in: allowedFolderIDs)
     }
 
     /// Люди из личных документов: полные имена, по одному на человека —

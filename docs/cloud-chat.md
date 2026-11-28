@@ -565,3 +565,79 @@ TEST_RUNNER_OPENAI_API_KEY=… TEST_RUNNER_EVAL_RUNS=2 TEST_RUNNER_EVAL_REPORT=/
 Проверка (`EVAL_ONLY=s3,f3,u1,g3,p1,c4`, 2 прогона): 11 из 12, $0,010, кэш
 98%; «Сколько у меня паспортов» — 4 в обоих прогонах. Незасчитанный ответ —
 верный, но назвал владельца «у вас», а проверка ждёт имя или «ваш».
+
+## Аудит OpenAI Harness, Progressive Disclosure GenUI и чистый префикс — 28.11.2026
+
+После сверки с актуальной документацией OpenAI (`openai-docs`: Responses API,
+Prompt Caching, Keep-Prefix-Unchanged, GPT-6.1/6.2, Vision, File Inputs,
+Compaction, Strict Structured Outputs) и независимого ревью тремя моделями
+архитектура переведена на строгий append-only Responses API harness и
+отключаемый по требованию навык GenUI.
+
+### OpenAI Responses API harness (`CloudChatEngine`)
+- **Строгий append-only префикс (кэш и сохранение reasoning на GPT-6.2+):**
+  первое сообщение `role: "developer"` (`sessionSystem`) замораживается на
+  время сессии. Изменения хранилища, владельца или даты не переписывают
+  начало истории — вместо этого в конец `input` дописывается короткое
+  сообщение `role: "developer"` (`vaultDelta`). Предыдущие картинки из
+  `history` больше не вырезаются (`withoutOldImages` возвращает историю без
+  мутаций). При отключении `cacheBreakpoint` (fallback после 400) префикс
+  остаётся в `input[0]` (`role: "developer"`), а не уезжает в некэшируемое
+  верхнее поле `instructions`.
+- **Compaction и `max_output_tokens`:** включён
+  `context_management: [{type: "compaction", compact_threshold: 80_000}]` с
+  автоматическим откатом в `relaxing()` при отказе сервера; `max_output_tokens`
+  увеличен до `25_000`.
+- **Модели и уровни рассуждения (`CloudChatModel`, `CloudChatReasoning`):**
+  добавлены актуальные ID `gpt-6.1-terra`, `gpt-6.2-sol`, `gpt-6.2-astra`
+  (по умолчанию остаётся `gpt-6-luna`; `none` разрешён только для Luna и
+  Terra). Убраны ложноположительные эвристики сложности по подстрокам `"план"`
+  и `"сумм"`, а признак вложений сбрасывается после хода с вложением.
+- **Чёткое разделение исходов SSE-потока (`CloudChatTurn.Status`):**
+  различаются `.completed`, `.incomplete(reason:)`, `.refused` и
+  `.transportEOF`. Обрыв или битый JSON аргументов `function_call` больше не
+  исполняется как `{}` — инструмент отклоняется с диагностикой. Отказ
+  (`response.refusal.delta`) показывается пользователю без nudge и без
+  GenUI-парсера. При завершении `response.completed` без дельт текст
+  доизвлекается из `output`.
+- **Retry и ошибки:** добавлен ограниченный retry (до 2 попыток, exponential
+  backoff + jitter + учёт заголовка `Retry-After`) для временных 429/5xx;
+  ошибки квоты/баланса/ключа никогда не повторяются. `URLError.timedOut`
+  отображается как таймаут, а не ложный «проверьте VPN». Сопоставление
+  откатов в `relaxing()` опирается на структурированные `error.code`/`error.param`.
+- **Очередь решений пользователя:** `recordDecision` во время активного
+  стрима складывает события в `pendingDecisions` и сбрасывает их в историю
+  в `finish()` как `role: "developer"`, исключая гонку и подмену речи
+  пользователя.
+- **Vision и Office-вложения:** изображения рендерятся до `2048 px`, уходят
+  с `detail: "original"` (автооткат на `"high"` при отказе) и текстовыми
+  метками страниц (`[Документ dN · стр. 1/3]`). Вложения `.docx`, `.xlsx`,
+  `.pptx`, `.csv` до 20 МБ передаются нативным `input_file` (`ChatAttachmentInbox`).
+- **Телеметрия `turn_ok`:** добавлены `reasoningTokens`,
+  `shortCacheWriteTokens` (`ttl_30m`), `longCacheWriteTokens` (`ttl_12h`),
+  `lastResponseID`, `lastReasoningContext`, `lastServiceTier`,
+  `lastInputTransformations`, `incompleteReason`.
+
+### Качество чтения, поиска и маскирования
+- **Полное чтение документов (`SearchIndexer`, `SearchIndexStore`, `get_document`):**
+  исправлен баг, из-за которого `documentText` читал только 1-ю страницу и
+  обрезал текст до 1200 символов. Добавлены `documentPages(documentID:)` и
+  пагинация в `get_document` (`page_from`, `page_to`, `char_offset`,
+  `max_chars` до 12 000, `pages_total`, `pages_returned`, `text_truncated`,
+  `total_chars`, `next_char_offset`, `field_meta`).
+- **Честная полнота и пагинация:** `list_documents`, `list_files`,
+  `list_expiring`, `list_folders` поддерживают `offset` и возвращают
+  `total`/`shown`/`has_more`/`next_offset`. `search_documents` возвращает
+  номер совпавшей страницы `page` и явно сообщает о снятых фильтрах
+  (`relaxed_filters: ["owner"]`). В описях `chatDocumentIndex` (до 200
+  самых новых) и `chatFolderIndex` (до 60) при обрезке дописывается явная
+  строка покрытия; предполагаемые развороты паспорта помечаются без
+  категоричности («предположительно разворот паспорта…»).
+- **Умная маска цифр (`SearchService.withoutNumbers`, `FieldKey.isSensitive`):**
+  календарные годы `1900...2099` и даты больше не затираются; маскируются
+  коды подразделения (`770-001`), номера от 5 цифр и не-годовые 4-значные
+  номера. `FieldKey.isSensitive` маскирует и `seriesNumber`, и `departmentCode`.
+- **Строгие схемы OpenAI (`CloudSchema.strict`):** необязательные `enum`,
+  `array`, `object`, `$ref`, `oneOf`, `allOf` оборачиваются в
+  `anyOf: [schema, {"type": "null"}]` (исправлен баг с `list_documents.type`),
+  что проверяется по всем инструментам в `OpenAIStrictSchemaTests`.

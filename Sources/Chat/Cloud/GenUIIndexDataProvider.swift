@@ -251,9 +251,9 @@ struct GenUIIndexDataProvider: GenUIDataProvider {
         return counts.max { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }?.key ?? "RUB"
     }
 
-    /// Номер договора в названии — «Договор № …»: цифры длиннее трёх закрыты
+    /// Номер договора в названии — «Договор № …», но годы (2024–2026) сохраняются
     static func withoutNumbers(_ text: String) -> String {
-        text.replacingOccurrences(of: #"\d{4,}"#, with: "…", options: .regularExpression)
+        SearchService.withoutNumbers(text)
     }
 
     private static let calendar = Calendar(identifier: .gregorian)

@@ -6,10 +6,10 @@ import UniformTypeIdentifiers
 
 /// Страницы документа картинками для инструмента view_document: модель
 /// «заходит посмотреть» скан — штамп регистрации, отметку о браке, детей.
-/// Фото — одна страница, PDF — указанные страницы. Длинная сторона — 1600 px,
+/// Фото — одна страница, PDF — указанные страницы. Длинная сторона — 2048 px,
 /// JPEG 0,85, не больше четырёх страниц за вызов
 enum CloudChatPages {
-    static let maxSide = 1600
+    static let maxSide = 2048
     static let maxPages = 4
 
     struct Pages {

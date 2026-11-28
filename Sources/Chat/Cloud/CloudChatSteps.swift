@@ -52,6 +52,13 @@ enum CloudChatSteps {
         case "propose_fact_card":
             let title = arguments["title"]?.string ?? ""
             return (.propose, title.isEmpty ? "Раскладываю по полям" : "Раскладываю по полям: «\(title)»")
+        case "propose_set_owner":
+            let name = arguments["full_name"]?.string ?? ""
+            return (.understand, name.isEmpty ? "Уточняю владельца" : "Предлагаю запомнить владельца: \(name)")
+        case "load_ui_skill":
+            return (.think, "Открываю справку по интерфейсу")
+        case "render_ui":
+            return (.open, "Собираю интерактивный блок")
         default:
             return nil
         }
@@ -78,6 +85,6 @@ enum CloudChatSteps {
     }
 
     private static func masked(_ text: String) -> String {
-        text.replacingOccurrences(of: #"\d{4,}"#, with: "…", options: .regularExpression)
+        SearchService.withoutNumbers(text)
     }
 }
