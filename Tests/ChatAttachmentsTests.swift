@@ -434,4 +434,50 @@ final class ChatAttachmentsTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ChatCardsPayload.self, from: data).cards, cards)
         XCTAssertEqual(cards.flatMap(\.documentIDs), [], "у вложений и предложений нет документов индекса")
     }
+
+    // MARK: - Нативный пикер и файлы без расширения
+
+    func testDocumentFilePickerUsesAsCopyAndAcceptsFilesWithoutFolders() throws {
+        let picker = DocumentFilePicker.makeViewController()
+        XCTAssertTrue(picker.allowsMultipleSelection)
+
+        let types = DocumentFilePicker.defaultContentTypes
+        let docx = try XCTUnwrap(UTType(filenameExtension: "docx"))
+        let xlsx = try XCTUnwrap(UTType(filenameExtension: "xlsx"))
+        let supported: [UTType] = [.pdf, .jpeg, .heic, .plainText, .mpeg4Audio, .data, .zip, docx, xlsx]
+        for type in supported {
+            XCTAssertTrue(types.contains { type.conforms(to: $0) }, "\(type.identifier) должен приниматься пикером")
+        }
+        XCTAssertFalse(types.contains { UTType.folder.conforms(to: $0) }, "папки не должны конкурировать с выбором файлов в asCopy")
+    }
+
+    func testExtensionlessMailAttachmentsAreDetectedAsImageAndPDF() async throws {
+        // Картинка без расширения — как вложения почты в «Загрузках» (`eid9301_attach_...`)
+        let imageURL = root.appendingPathComponent("eid9301_attach_93ffb2c6eb5b91")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 80, height: 60))
+        let jpeg = renderer.jpegData(withCompressionQuality: 0.8) { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 80, height: 60))
+        }
+        try jpeg.write(to: imageURL)
+
+        // PDF без расширения
+        let pdfURL = root.appendingPathComponent("eid9301_pdf_attach")
+        let pdfData = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 200, height: 200)).pdfData { ctx in
+            ctx.beginPage()
+            ("Document 2026" as NSString).draw(at: CGPoint(x: 20, y: 20), withAttributes: [.font: UIFont.systemFont(ofSize: 14)])
+        }
+        try pdfData.write(to: pdfURL)
+
+        let added = await inbox.add(urls: [imageURL, pdfURL])
+        XCTAssertEqual(added.count, 2)
+        XCTAssertTrue(added[0].contentType?.conforms(to: .image) == true, "картинка без расширения должна определиться как image")
+        XCTAssertTrue(added[1].contentType?.conforms(to: .pdf) == true, "PDF без расширения должен определиться как pdf")
+
+        let imgPages = await inbox.modelPages(added[0].id)
+        XCTAssertEqual(imgPages?.images.count, 1)
+        let pdfPages = await inbox.modelPages(added[1].id)
+        XCTAssertEqual(pdfPages?.images.count, 1)
+        XCTAssertTrue(pdfPages?.text?.contains("Document 2026") == true)
+    }
 }

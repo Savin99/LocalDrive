@@ -214,17 +214,11 @@ struct FolderDetailView: View {
         .onChange(of: store.files(in: folder).map(\.name)) { _, names in
             pruneSelection(to: names)
         }
-        .fileImporter(
+        .documentFilePicker(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
             allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                importPickedFiles(urls)
-            case .failure(let error):
-                failure = Failure(title: "Файл не добавлен", message: error.localizedDescription)
-            }
+        ) { urls in
+            importPickedFiles(urls)
         }
         .alert(
             failure?.title ?? "",

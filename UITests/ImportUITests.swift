@@ -49,4 +49,41 @@ final class ImportUITests: XCTestCase {
         XCTAssertTrue(imported.waitForExistence(timeout: 10), "файл не появился в папке после «Открыть»")
         XCTAssertFalse(app.alerts["Файл не добавлен"].exists)
     }
+
+    func testDocumentFromFilesAttachesInChat() throws {
+        let app = XCUIApplication()
+        app.launch()
+
+        let attach = app.buttons["chatAttach"]
+        XCTAssertTrue(attach.waitForExistence(timeout: 10))
+        attach.tap()
+
+        let fileItem = app.buttons["Файл"].firstMatch
+        XCTAssertTrue(fileItem.waitForExistence(timeout: 5), "в меню вложений чата нет «Файл»\n" + app.debugDescription)
+        fileItem.tap()
+
+        let browse = app.buttons["Обзор"].firstMatch
+        if browse.waitForExistence(timeout: 5) { browse.tap() }
+        let onDevice = NSPredicate(format: "(label BEGINSWITH %@ OR label BEGINSWITH %@) AND label CONTAINS %@", "На", "On", "iPhone")
+        let place = app.buttons.matching(onDevice).firstMatch.exists
+            ? app.buttons.matching(onDevice).firstMatch
+            : app.staticTexts.matching(onDevice).firstMatch
+        if place.waitForExistence(timeout: 3) { place.tap() }
+        let appFolder = app.staticTexts["LocalDrive"].firstMatch
+        if appFolder.waitForExistence(timeout: 5) { appFolder.tap() }
+
+        let hint = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Куда положить")).firstMatch
+        XCTAssertTrue(hint.waitForExistence(timeout: 10), "в окне выбора чата нет файла-подсказки\n" + app.debugDescription)
+        hint.tap()
+        let open = app.buttons["Открыть"]
+        if open.waitForExistence(timeout: 3), open.isEnabled { open.tap() }
+
+        let strip = app.otherElements["chatAttachmentStrip"]
+        let remove = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Куда положить")).firstMatch
+        XCTAssertTrue(
+            strip.waitForExistence(timeout: 10) || remove.waitForExistence(timeout: 2),
+            "вложение не появилось в чате после «Открыть»\n" + app.debugDescription
+        )
+        XCTAssertFalse(app.alerts["Не всё добавилось"].exists)
+    }
 }

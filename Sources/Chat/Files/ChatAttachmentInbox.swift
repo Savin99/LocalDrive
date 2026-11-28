@@ -101,6 +101,12 @@ final class ChatAttachmentInbox {
                 }.value
                 added.append(attachment(id: id, at: copied))
             } catch {
+                let nsError = error as NSError
+                AppTelemetry.live?.recordError(
+                    category: "import",
+                    code: "chat_attachment_copy_failed",
+                    message: "Не удалось добавить вложение в чат: \(nsError.domain) (\(nsError.code))"
+                )
                 try? FileManager.default.removeItem(at: folder)
             }
         }
@@ -274,7 +280,7 @@ final class ChatAttachmentInbox {
         textOffset: Int = 0
     ) -> AttachmentPages? {
         let ext = url.pathExtension.lowercased()
-        let resolvedType = type ?? UTType(filenameExtension: ext)
+        let resolvedType = type ?? UTType(filenameExtension: ext) ?? Self.detectContentType(at: url)
         let safeOffset = max(0, textOffset)
         if resolvedType?.conforms(to: .pdf) == true {
             guard let document = PDFDocument(url: url) else { return nil }
@@ -432,15 +438,40 @@ final class ChatAttachmentInbox {
 
     private func attachment(id: String, at url: URL) -> ChatAttachment {
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        let extType = url.pathExtension.isEmpty ? nil : UTType(filenameExtension: url.pathExtension)
+        let detectedType = extType ?? Self.detectContentType(at: url)
         let item = ChatAttachment(
             id: id,
             name: url.lastPathComponent,
             url: url,
-            contentType: UTType(filenameExtension: url.pathExtension),
+            contentType: detectedType,
             byteCount: size
         )
         names[id] = item.name
         return item
+    }
+
+    /// Для файлов без расширения (например, вложения почты в «Загрузках» вроде
+    /// `eid9301_attach_...`) определяем тип по заголовку: PDF, картинка или текст
+    nonisolated static func detectContentType(at url: URL) -> UTType? {
+        if let handle = try? FileHandle(forReadingFrom: url),
+           let head = try? handle.read(upToCount: 16) {
+            try? handle.close()
+            if head.starts(with: Data("%PDF-".utf8)) {
+                return .pdf
+            }
+        }
+        if let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+           let identifier = CGImageSourceGetType(source) as String?,
+           let imageType = UTType(identifier) {
+            return imageType
+        }
+        if let values = try? url.resourceValues(forKeys: [.contentTypeKey]),
+           let type = values.contentType,
+           type != .data, type != .item {
+            return type
+        }
+        return nil
     }
 
     /// Каталог вложений — с защитой .complete и вне резервной копии iPhone

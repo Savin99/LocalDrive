@@ -75,17 +75,11 @@ struct FeedFolderView: View {
             await backfillAspects()
         }
         .onChange(of: store.revision) { _, _ in syncFromStore() }
-        .fileImporter(
+        .documentFilePicker(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
             allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                importPickedFiles(urls)
-            case .failure(let error):
-                importError = error.localizedDescription
-            }
+        ) { urls in
+            importPickedFiles(urls)
         }
         .alert(
             "Файл не добавлен",

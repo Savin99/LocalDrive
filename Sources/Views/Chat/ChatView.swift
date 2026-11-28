@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -26,6 +27,12 @@ struct ChatView: View {
     @State private var confirmation: GenUIConfirmation?
     /// Что лежит в буфере: фото, PDF, файл — строка «Вставить» над полем ввода
     @State private var clipboard: ClipboardKind?
+    /// Пикеры вложений и ошибки живут на корневом экране чата, а не внутри Menu
+    @State private var pickingPhotos = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var pickingFiles = false
+    @State private var isImportingAttachments = false
+    @State private var attachmentFailedCount = 0
 
     /// Подсказки пустого чата: текст уходит сообщением, значок — серый, как в ChatGPT
     private static let suggestions: [(text: String, symbol: String)] = [
@@ -73,6 +80,18 @@ struct ChatView: View {
                         } onAdded: { _ in
                             composerFocused = false
                         }
+                    }
+                    if isImportingAttachments {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Добавляю файл…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular, in: Capsule())
                     }
                     ChatAttachmentStrip(inbox: session.inbox)
                     composer
@@ -159,6 +178,28 @@ struct ChatView: View {
         ) {
             Button("Подтвердить") { resolveConfirmation(true) }
             Button("Отмена", role: .cancel) { resolveConfirmation(false) }
+        }
+        .documentFilePicker(isPresented: $pickingFiles, allowsMultipleSelection: true) { urls in
+            importChatFiles(urls)
+        }
+        .photosPicker(
+            isPresented: $pickingPhotos,
+            selection: $pickedPhotos,
+            maxSelectionCount: 10,
+            matching: .any(of: [.images, .screenshots])
+        )
+        .onChange(of: pickedPhotos) { _, items in
+            guard !items.isEmpty else { return }
+            pickedPhotos = []
+            importChatPhotos(items)
+        }
+        .alert(
+            "Не всё добавилось",
+            isPresented: Binding(get: { attachmentFailedCount > 0 }, set: { if !$0 { attachmentFailedCount = 0 } })
+        ) {
+            Button("OK", role: .cancel) { attachmentFailedCount = 0 }
+        } message: {
+            Text("Не удалось взять \(pluralize(attachmentFailedCount, "файл", "файла", "файлов")). Если он в iCloud, проверьте интернет и попробуйте ещё раз.")
         }
         // MainView не листает страницы свайпом, начатым над полем ввода
         .preference(key: ChatComposerHeightKey.self, value: composerAreaHeight)
@@ -354,9 +395,20 @@ struct ChatView: View {
     /// «+» — вложения: фото, файл, вставка из буфера. Брошенные файлы видны
     /// над строкой ввода, в хранилище они попадают только по «Принять»
     private var attachButton: some View {
-        ChatAttachmentMenu(inbox: session.inbox) { _ in
-            composerFocused = false
-        } label: {
+        ChatAttachmentMenu(
+            inbox: session.inbox,
+            onPickPhotos: {
+                composerFocused = false
+                pickingPhotos = true
+            },
+            onPickFiles: {
+                composerFocused = false
+                pickingFiles = true
+            },
+            onAdded: { _ in
+                composerFocused = false
+            }
+        ) {
             Image(systemName: "plus")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(Theme.ink)
@@ -365,6 +417,29 @@ struct ChatView: View {
                 .accessibilityLabel("Вложение")
         }
         .padding(.bottom, 6)
+    }
+
+    private func importChatFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        isImportingAttachments = true
+        Task {
+            let added = await session.inbox.add(urls: urls)
+            isImportingAttachments = false
+            attachmentFailedCount = max(0, urls.count - added.count)
+            if !added.isEmpty { composerFocused = false }
+        }
+    }
+
+    private func importChatPhotos(_ items: [PhotosPickerItem]) {
+        isImportingAttachments = true
+        Task {
+            let picked = await PickedMediaFile.load(items)
+            let added = await session.inbox.add(urls: picked.files)
+            PickedMediaFile.cleanUp(picked.files)
+            isImportingAttachments = false
+            attachmentFailedCount = picked.failed + max(0, picked.files.count - added.count)
+            if !added.isEmpty { composerFocused = false }
+        }
     }
 
     /// `text == nil` — отправить поле ввода и очистить его; иначе это чип,

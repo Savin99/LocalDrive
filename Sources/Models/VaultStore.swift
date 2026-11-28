@@ -737,6 +737,12 @@ final class VaultStore {
                 }.value
                 result.imported.append(copied.lastPathComponent)
             } catch {
+                let nsError = error as NSError
+                AppTelemetry.live?.recordError(
+                    category: "import",
+                    code: "vault_file_copy_failed",
+                    message: "Не удалось скопировать файл в хранилище: \(nsError.domain) (\(nsError.code))"
+                )
                 result.failed.append(url.lastPathComponent)
             }
         }
@@ -745,7 +751,9 @@ final class VaultStore {
     }
 
     /// Уникальное имя выбирается уже внутри координатора: пока файл
-    /// скачивался, в папку мог попасть другой с тем же именем
+    /// скачивался, в папку мог попасть другой с тем же именем.
+    /// Если координатор не принял уже локальную копию (например, из `asCopy: true`),
+    /// пробуем прямое копирование читаемого файла.
     nonisolated static func coordinatedCopy(from source: URL, into directory: URL) throws -> URL {
         var coordinationError: NSError?
         var outcome: Result<URL, Error> = .failure(CocoaError(.fileReadUnknown))
@@ -755,17 +763,27 @@ final class VaultStore {
             error: &coordinationError
         ) { readable in
             outcome = Result {
-                let destination = uniqueDestination(for: source.lastPathComponent, in: directory)
-                try FileManager.default.copyItem(at: readable, to: destination)
-                try? FileManager.default.setAttributes(
-                    [.protectionKey: FileProtectionType.complete, .creationDate: Date()],
-                    ofItemAtPath: destination.path
-                )
-                return destination
+                try copyVerifiedFile(from: readable, preferredName: source.lastPathComponent, into: directory)
             }
         }
-        if let coordinationError { throw coordinationError }
+        if let coordinationError {
+            if FileManager.default.isReadableFile(atPath: source.path) {
+                return try copyVerifiedFile(from: source, preferredName: source.lastPathComponent, into: directory)
+            }
+            throw coordinationError
+        }
         return try outcome.get()
+    }
+
+    nonisolated private static func copyVerifiedFile(from readable: URL, preferredName: String, into directory: URL) throws -> URL {
+        let safeName = preferredName.isEmpty ? "Файл" : preferredName
+        let destination = uniqueDestination(for: safeName, in: directory)
+        try FileManager.default.copyItem(at: readable, to: destination)
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.complete, .creationDate: Date()],
+            ofItemAtPath: destination.path
+        )
+        return destination
     }
 
     // Импорт из «Файлов» (security-scoped доступ обеспечивает вызывающий код)

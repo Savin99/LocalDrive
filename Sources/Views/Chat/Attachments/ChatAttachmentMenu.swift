@@ -1,27 +1,28 @@
-import PhotosUI
 import SwiftUI
-import UniformTypeIdentifiers
+import UIKit
 
 // «+» у поля ввода: фото, файл, вставка из буфера. Вложения становятся
 // временными копиями, а в хранилище попадают только через предложение в чате.
-// Камеры нет: ей нужен свой доступ в Info.plist и обёртка UIKit
+// Сами пикеры (`.documentFilePicker`, `.photosPicker`) и `.alert` живут на
+// корневом `ChatView`, а не на `Menu` внутри `safeAreaInset`/`glassEffect`:
+// на iOS 26/27 презентация из закрывающегося `Menu` ломала кнопку «Открыть».
 struct ChatAttachmentMenu<Content: View>: View {
     let inbox: ChatAttachmentInbox
+    let onPickPhotos: () -> Void
+    let onPickFiles: () -> Void
     let onAdded: ([ChatAttachment]) -> Void
     let label: () -> Content
 
-    @State private var pickingPhotos = false
-    @State private var photos: [PhotosPickerItem] = []
-    @State private var importing = false
-    /// Сколько файлов не удалось взять — для предупреждения
-    @State private var failedCount = 0
-
     init(
         inbox: ChatAttachmentInbox,
+        onPickPhotos: @escaping () -> Void,
+        onPickFiles: @escaping () -> Void,
         onAdded: @escaping ([ChatAttachment]) -> Void = { _ in },
         @ViewBuilder label: @escaping () -> Content
     ) {
         self.inbox = inbox
+        self.onPickPhotos = onPickPhotos
+        self.onPickFiles = onPickFiles
         self.onAdded = onAdded
         self.label = label
     }
@@ -29,14 +30,14 @@ struct ChatAttachmentMenu<Content: View>: View {
     var body: some View {
         Menu {
             Button {
-                pickingPhotos = true
+                onPickPhotos()
             } label: {
                 Label("Фото", systemImage: "photo.on.rectangle")
             }
             .accessibilityIdentifier("chatAttachPhoto")
 
             Button {
-                importing = true
+                onPickFiles()
             } label: {
                 Label("Файл", systemImage: "doc")
             }
@@ -55,53 +56,23 @@ struct ChatAttachmentMenu<Content: View>: View {
             label()
         }
         .accessibilityIdentifier("chatAttach")
-        .photosPicker(
-            isPresented: $pickingPhotos,
-            selection: $photos,
-            maxSelectionCount: 10,
-            matching: .any(of: [.images, .screenshots])
-        )
-        .onChange(of: photos) { _, items in
-            guard !items.isEmpty else { return }
-            photos = []
-            Task { onAdded(await addPhotos(items)) }
-        }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            switch result {
-            case .success(let urls) where !urls.isEmpty:
-                Task {
-                    let added = await inbox.add(urls: urls)
-                    failedCount = urls.count - added.count
-                    onAdded(added)
-                }
-            case .failure:
-                failedCount = 1
-            default:
-                break
-            }
-        }
-        .alert("Не всё добавилось", isPresented: Binding(get: { failedCount > 0 }, set: { if !$0 { failedCount = 0 } })) {
-            Button("OK", role: .cancel) { failedCount = 0 }
-        } message: {
-            Text("Не удалось взять \(pluralize(failedCount, "файл", "файла", "файлов")). Если он в iCloud, проверьте интернет и попробуйте ещё раз.")
-        }
-    }
-
-    /// Фото из галереи — файлами, с именем по дате, как у фото в папке.
-    /// Неудача не пропадает молча: о ней говорит строка над полем ввода
-    private func addPhotos(_ items: [PhotosPickerItem]) async -> [ChatAttachment] {
-        let picked = await PickedMediaFile.load(items)
-        let added = await inbox.add(urls: picked.files)
-        PickedMediaFile.cleanUp(picked.files)
-        failedCount = picked.failed + (picked.files.count - added.count)
-        return added
     }
 }
 
 extension ChatAttachmentMenu where Content == ChatAttachmentPlusLabel {
     /// Меню с круглой кнопкой «+», как у поля ввода ChatGPT
-    init(inbox: ChatAttachmentInbox, onAdded: @escaping ([ChatAttachment]) -> Void = { _ in }) {
-        self.init(inbox: inbox, onAdded: onAdded) { ChatAttachmentPlusLabel() }
+    init(
+        inbox: ChatAttachmentInbox,
+        onPickPhotos: @escaping () -> Void,
+        onPickFiles: @escaping () -> Void,
+        onAdded: @escaping ([ChatAttachment]) -> Void = { _ in }
+    ) {
+        self.init(
+            inbox: inbox,
+            onPickPhotos: onPickPhotos,
+            onPickFiles: onPickFiles,
+            onAdded: onAdded
+        ) { ChatAttachmentPlusLabel() }
     }
 }
 
