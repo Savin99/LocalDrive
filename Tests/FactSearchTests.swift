@@ -96,6 +96,34 @@ final class FactSearchTests: XCTestCase {
         XCTAssertEqual(titles("45К1234"), ["Дом Камилы"])
     }
 
+    func testSubtitleSearchFindsCardAndRanksBetweenTitleAndValue() throws {
+        let parking = FactItem(kind: .text, label: "Парковка", value: "-2 этаж, место 114")
+        let car = FactCard(
+            title: "Машина",
+            subtitle: "Kia Rio, белая",
+            symbol: "car.fill",
+            items: [parking],
+            updatedAt: Date(timeIntervalSince1970: 4_000)
+        )
+        let titleCar = FactCard(
+            title: "Kia Service",
+            items: [FactItem(kind: .phone, label: "Телефон", value: "+7 495 111-22-33")],
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        let noteCar = FactCard(
+            title: "Заметка",
+            items: [FactItem(kind: .note, label: "Текст", value: "Проверить Kia перед поездкой")],
+            updatedAt: Date(timeIntervalSince1970: 5_000)
+        )
+
+        let pool = [car, titleCar, noteCar]
+        XCTAssertEqual(FactSearch.matches("Kia", in: pool).map(\.card.title), ["Kia Service", "Машина", "Заметка"])
+        let carMatch = try XCTUnwrap(FactSearch.matches("парковка Kia Rio", in: pool).first)
+        XCTAssertEqual(carMatch.card.title, "Машина")
+        XCTAssertEqual(carMatch.itemIDs, [parking.id])
+        XCTAssertTrue(carMatch.namedByTitle)
+    }
+
     @MainActor
     func testStoreSearchReturnsAllForEmptyQuery() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("FactSearch-\(UUID().uuidString)")

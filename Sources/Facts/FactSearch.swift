@@ -107,9 +107,10 @@ enum FactSearch {
         case relaxed
     }
 
-    /// Где нашлось слово запроса. Вес: название — главное
+    /// Где нашлось слово запроса. Вес: название — главное, затем подпись карточки
     private enum Place: Int {
         case title = 8
+        case subtitle = 6
         case label = 4
         case kind = 3
         case value = 2
@@ -117,6 +118,7 @@ enum FactSearch {
 
     private static func evaluate(_ card: FactCard, terms: [Term], mode: Mode) -> Match? {
         let title = SearchText.tokens(in: card.title)
+        let subtitle = card.subtitle.map(SearchText.tokens(in:)) ?? []
         let items = card.items.map { item in
             (
                 id: item.id,
@@ -133,12 +135,14 @@ enum FactSearch {
         var highlighted = Set<UUID>()
 
         for term in terms {
-            // Слово из названия выбирает карточку, а не поле: «дом Камилы»
-            // показывает карточку целиком. Иначе подсвечиваются поля самого
-            // сильного места: подпись, затем вид, затем значение
+            // Слово из названия или подписи выбирает карточку, а не поле:
+            // «дом Камилы» и «Kia Rio» показывают карточку целиком. Иначе
+            // подсвечиваются поля самого сильного места: подпись, вид, значение
             let place: Place
             if title.contains(where: { matches($0, term) }) {
                 place = .title
+            } else if subtitle.contains(where: { matches($0, term) }) {
+                place = .subtitle
             } else {
                 // Вид поля — только для общих слов: «где живёт» → адрес. Особое
                 // слово видом не находится: «какого числа у Ольги день
@@ -158,7 +162,7 @@ enum FactSearch {
                 matchedGeneric += 1
             } else {
                 matchedSpecific += 1
-                if place == .title { specificInTitle = true }
+                if place == .title || place == .subtitle { specificInTitle = true }
             }
         }
 

@@ -185,8 +185,8 @@ final class FactChatTests: XCTestCase {
     // MARK: - Облако: оформление карточки агентом
 
     /// Агент может задать подпись, цвет палитры, вид и значки; в строгой
-    /// схеме OpenAI необязательный список — ["string", "null"] с тем же enum
-    /// (Structured Outputs, «All fields must be required»)
+    /// схеме OpenAI необязательный enum оборачивается в anyOf: [enumSchema, null]
+    /// (иначе сервер отклоняет null, которого нет в списке enum)
     func testProposeSchemaOffersDesignAsStrictEnums() throws {
         let propose = try XCTUnwrap(CloudChatFactTools.tools.first { $0["name"]?.string == "propose_fact_card" })
         let properties = try XCTUnwrap(propose["parameters"]?["properties"]?.object)
@@ -199,9 +199,19 @@ final class FactChatTests: XCTestCase {
         XCTAssertEqual(strict["additionalProperties"]?.bool, false)
         XCTAssertEqual(Set(strict["required"]?.array?.compactMap(\.string) ?? []), Set(properties.keys))
         XCTAssertEqual(strict["properties"]?["title"]?["type"], "string", "обязательное — без null")
-        XCTAssertEqual(strict["properties"]?["color"]?["type"], ["string", "null"])
-        XCTAssertEqual(strict["properties"]?["color"]?["enum"], properties["color"]?["enum"])
-        XCTAssertEqual(strict["properties"]?["style"]?["type"], ["string", "null"])
+
+        let colorBranches = try XCTUnwrap(strict["properties"]?["color"]?["anyOf"]?.array)
+        XCTAssertEqual(colorBranches.count, 2)
+        XCTAssertEqual(colorBranches.first?["type"], "string")
+        XCTAssertEqual(colorBranches.first?["enum"], properties["color"]?["enum"])
+        XCTAssertEqual(colorBranches.last?["type"], "null")
+
+        let styleBranches = try XCTUnwrap(strict["properties"]?["style"]?["anyOf"]?.array)
+        XCTAssertEqual(styleBranches.count, 2)
+        XCTAssertEqual(styleBranches.first?["type"], "string")
+        XCTAssertEqual(styleBranches.first?["enum"], properties["style"]?["enum"])
+        XCTAssertEqual(styleBranches.last?["type"], "null")
+
         XCTAssertEqual(strict["properties"]?["subtitle"]?["type"], ["string", "null"])
 
         let find = try XCTUnwrap(OpenAIChatDialect.tools.array?.first { $0["name"]?.string == "find_fact_cards" }?["parameters"])
