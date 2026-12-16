@@ -39,7 +39,10 @@ actor SearchIndexer {
     static let chunkLength = 1500
 
     private let databaseURL: URL?
+    private let protectedDataAvailable: @Sendable () -> Bool
     private var store: SearchIndexStore?
+    private var needsReconcile = false
+    private var openRetry: Task<Void, Never>?
     /// Папки, которые сейчас разрешено индексировать
     private var folders: [UUID: IndexableFolder] = [:]
     private var queue: [DiskFile] = []
@@ -87,10 +90,12 @@ actor SearchIndexer {
     /// `databaseURL == nil` — база в памяти, для тестов
     init(
         databaseURL: URL?,
+        protectedDataAvailable: @escaping @Sendable () -> Bool,
         pageImage: @escaping @Sendable (URL) -> PageImage? = DocumentPageImage.load,
         cloudPages: @escaping @Sendable (URL) -> [CloudPage]? = CloudPageImages.pages
     ) {
         self.databaseURL = databaseURL
+        self.protectedDataAvailable = protectedDataAvailable
         self.pageImage = pageImage
         self.cloudPages = cloudPages
         (progressUpdates, progressContinuation) = AsyncStream.makeStream(
@@ -119,11 +124,20 @@ actor SearchIndexer {
     func update(folders snapshot: [IndexableFolder]) {
         folders = Dictionary(snapshot.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         queue.removeAll { folders[$0.folderID] == nil }
-        guard let store = openStore() else { return }
+        reconcile()
+    }
+
+    private func reconcile(allowRetry: Bool = true) {
+        openRetry?.cancel()
+        openRetry = nil
+        // Очередь строится только после открытия. При отказе повторяем сверку
+        // с текущими папками, чтобы за время ожидания можно было скрыть папку.
+        needsReconcile = true
+        guard !isSuspended, let store = openStore(allowRetry: allowRetry) else { return }
 
         do {
             try store.deleteFolders(except: Set(folders.keys))
-            let disk = scan(snapshot)
+            let disk = scan(Array(folders.values))
             var indexed = Set<FileKey>()
             for state in try store.fileStates() {
                 let key = FileKey(folderID: state.folderID, name: state.fileName)
@@ -143,6 +157,7 @@ actor SearchIndexer {
                 enqueue(file)
             }
             retriedFailures = true
+            needsReconcile = false
         } catch {
             handle(error)
         }
@@ -247,6 +262,8 @@ actor SearchIndexer {
     /// Приложение уходит в фон: на заблокированном iPhone база недоступна
     func suspend() {
         isSuspended = true
+        openRetry?.cancel()
+        openRetry = nil
         // База в памяти живёт, пока открыта, поэтому закрываем только файл
         if databaseURL != nil, current == nil, modelCurrent == nil, cloudCurrent == nil {
             store?.close()
@@ -261,14 +278,19 @@ actor SearchIndexer {
         // Сеть могла смениться: VPN включили, облако разгрузилось. Неверный
         // ключ и имя модели ждут смены настроек
         if let paused = cloudPaused, paused != .keyRejected, paused != .modelNotFound { cloudPaused = nil }
+        if needsReconcile {
+            reconcile()
+            return
+        }
         startWorker()
         startCloudWorker()
         startModelWorker()
     }
 
-    /// Дождаться, пока обе очереди опустеют. Для тестов
+    /// Дождаться повтора открытия и опустошения очередей. Для тестов
     func waitUntilIdle() async {
-        while worker != nil || modelWorker != nil || cloudWorker != nil {
+        while openRetry != nil || worker != nil || modelWorker != nil || cloudWorker != nil {
+            if let openRetry { await openRetry.value }
             if let worker { await worker.value }
             if let cloudWorker { await cloudWorker.value }
             if let modelWorker { await modelWorker.value }
@@ -328,15 +350,15 @@ actor SearchIndexer {
     }
 
     private func startModelWorker() {
-        guard modelWorker == nil, worker == nil, queue.isEmpty, !isSuspended, cloudReader == nil,
-              reader != nil, modelUnavailable == nil else { return }
+        guard !folders.isEmpty, !needsReconcile, modelWorker == nil, worker == nil, queue.isEmpty,
+              !isSuspended, cloudReader == nil, reader != nil, modelUnavailable == nil else { return }
         modelWorker = Task(priority: .background) { [weak self] in
             await self?.drainModel()
         }
     }
 
     private func drainModel() async {
-        refillModelQueue()
+        if !isSuspended { refillModelQueue() }
         while !isSuspended, modelUnavailable == nil, queue.isEmpty, worker == nil,
               let reader, !Task.isCancelled, !modelQueue.isEmpty {
             let candidate = modelQueue.removeFirst()
@@ -396,15 +418,15 @@ actor SearchIndexer {
     }
 
     private func startCloudWorker() {
-        guard cloudWorker == nil, worker == nil, queue.isEmpty, !isSuspended,
-              cloudReader != nil, cloudPaused == nil else { return }
+        guard !folders.isEmpty, !needsReconcile, cloudWorker == nil, worker == nil, queue.isEmpty,
+              !isSuspended, cloudReader != nil, cloudPaused == nil else { return }
         cloudWorker = Task(priority: .background) { [weak self] in
             await self?.drainCloud()
         }
     }
 
     private func drainCloud() async {
-        if let reader = cloudReader, let store = openStore() {
+        if !isSuspended, let reader = cloudReader, let store = openStore() {
             do {
                 cloudQueue = try store.cloudCandidates(mark: reader.mark, folders: Set(folders.keys))
             } catch {
@@ -880,7 +902,10 @@ actor SearchIndexer {
 
     // MARK: - База
 
-    private func openStore() -> SearchIndexStore? {
+    private func openStore(allowRetry: Bool = false) -> SearchIndexStore? {
+        // В фоне сверка остановлена, но уже присланные удаления и переименования
+        // нужно применить, пока защищённые файлы ещё доступны.
+        guard databaseURL == nil || protectedDataAvailable() else { return nil }
         if let store { return store }
         do {
             store = try makeStore()
@@ -892,11 +917,25 @@ actor SearchIndexer {
             }
             removeDatabaseFiles()
             store = try? makeStore()
+        } catch let error as SQLiteError where allowRetry && databaseURL != nil
+            && [SQLITE_CANTOPEN, SQLITE_IOERR, SQLITE_BUSY, SQLITE_LOCKED].contains(error.code) {
+            // Короткий сбой может случиться уже после активации сцены.
+            // Повторяем один раз, не блокируя актор и не удаляя ручные правки.
+            openRetry = Task {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                openRetry = nil
+                reconcile(allowRetry: false)
+            }
         } catch {
-            log.error("индекс не открылся: \(String(describing: error), privacy: .public)")
             let errorType = String(describing: type(of: error))
+            let sqliteCode = (error as? SQLiteError).map { String($0.code) }
+            log.error("индекс не открылся: \(errorType, privacy: .public) \(sqliteCode ?? "-", privacy: .public)")
             Task { @MainActor in
-                AppTelemetry.live?.recordError(category: "search-index", code: "open_failed", message: "Индекс не открылся: \(errorType)")
+                AppTelemetry.live?.recordError(
+                    category: "search-index", code: "open_failed", message: "Индекс не открылся: \(errorType)",
+                    meta: sqliteCode.map { ["sqliteCode": $0] }
+                )
             }
         }
         return store
@@ -931,7 +970,7 @@ actor SearchIndexer {
     /// Ошибка ввода-вывода чаще всего значит, что iPhone заблокировали и
     /// файл базы стал недоступен. Соединение переоткроется при следующем обращении
     private func handle(_ error: Error) {
-        log.error("ошибка индекса: \(String(describing: error), privacy: .public)")
+        log.error("ошибка индекса: \(String(describing: type(of: error)), privacy: .public)")
         if databaseURL != nil {
             store?.close()
             store = nil

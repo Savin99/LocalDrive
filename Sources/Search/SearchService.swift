@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// Документ в выдаче: живой файл хранилища и то, чем он совпал
 struct SearchResult: Identifiable {
@@ -34,6 +35,9 @@ final class SearchService {
     @ObservationIgnored private let indexer: SearchIndexer
     @ObservationIgnored private let commands: AsyncStream<Command>.Continuation
     @ObservationIgnored private var reconcileTask: Task<Void, Never>?
+    @ObservationIgnored private let protectedDataAvailable: @Sendable () -> Bool
+    @ObservationIgnored private var needsVaultReload: Bool
+    @ObservationIgnored nonisolated(unsafe) private var unlockObserver: NSObjectProtocol?
 
     private enum Command: Sendable {
         case update([IndexableFolder])
@@ -63,7 +67,8 @@ final class SearchService {
         cloud: CloudRecognitionStore? = nil,
         cloudReader: (any CloudReading)? = nil,
         cloudPages: @escaping @Sendable (URL) -> [CloudPage]? = CloudPageImages.pages,
-        owner: OwnerIdentity? = nil
+        owner: OwnerIdentity? = nil,
+        protectedDataAvailable: (@Sendable () -> Bool)? = nil
     ) {
         self.store = store
         // Индекс в памяти — тесты: владелец тоже только в памяти
@@ -72,11 +77,24 @@ final class SearchService {
         self.documentModel = documentModel
         let cloud = cloud ?? CloudRecognitionStore()
         self.cloud = cloud
-        let indexer = SearchIndexer(databaseURL: databaseURL, pageImage: pageImage, cloudPages: cloudPages)
+        let application = UIApplication.shared
+        let available: @Sendable () -> Bool = protectedDataAvailable ?? { application.isProtectedDataAvailable }
+        self.protectedDataAvailable = available
+        needsVaultReload = databaseURL != nil && !available() && store.folders.isEmpty
+        let indexer = SearchIndexer(
+            databaseURL: databaseURL, protectedDataAvailable: available, pageImage: pageImage, cloudPages: cloudPages
+        )
         self.indexer = indexer
 
         let (stream, continuation) = AsyncStream.makeStream(of: Command.self)
         commands = continuation
+        if databaseURL != nil {
+            unlockObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.reconcile() }
+            }
+        }
         // Команды доходят до индекса строго по порядку: иначе сверка, снятая
         // до скрытия папки, могла бы выполниться после него и вернуть папку в индекс
         Task.detached(priority: .utility) {
@@ -121,6 +139,10 @@ final class SearchService {
         }
     }
 
+    deinit {
+        if let unlockObserver { NotificationCenter.default.removeObserver(unlockObserver) }
+    }
+
     /// Подключить или отключить второе чтение. Тесты подключают подделку модели
     func useDocumentReader(_ reader: (any DocumentReading)?) {
         commands.yield(.reader(reader))
@@ -162,6 +184,16 @@ final class SearchService {
     func reconcile() {
         reconcileTask?.cancel()
         reconcileTask = nil
+        // При старте под блокировкой vault.json тоже закрыт. Пустой снимок
+        // стёр бы документы и ручные правки из уже доступного после разблокировки индекса.
+        if needsVaultReload {
+            guard protectedDataAvailable() else { return }
+            if store.folders.isEmpty, store.revision == 0 { store.reload() }
+            // reload() не различает пустое хранилище и ошибку чтения.
+            // До появления папок нет ни данных для поиска, ни оснований очищать индекс.
+            guard !store.folders.isEmpty else { return }
+            needsVaultReload = false
+        }
         let snapshot = searchableFolders.map { IndexableFolder(id: $0.id, url: store.folderURL($0)) }
         commands.yield(.update(snapshot))
     }
@@ -184,6 +216,7 @@ final class SearchService {
     }
 
     func resume() {
+        if needsVaultReload { reconcile() }
         commands.yield(.resume)
     }
 

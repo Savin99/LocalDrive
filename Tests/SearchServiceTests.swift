@@ -1,3 +1,4 @@
+import SQLite3
 import UIKit
 import XCTest
 @testable import LocalDrive
@@ -81,6 +82,75 @@ final class SearchServiceTests: XCTestCase {
 
     private func names(_ query: String) async -> [String] {
         await search.search(query).map(\.file.name)
+    }
+
+    // MARK: - Открытие защищённого индекса
+
+    func testTransientCantOpenRetriesIndexingWithoutAnotherUpdate() async throws {
+        let folder = try makeFolder("Архив")
+        let name = try XCTUnwrap(store.importData(Data("Текст".utf8), preferredName: "a.txt", to: folder))
+        let database = root.appendingPathComponent("index.sqlite")
+        // Каталог на месте базы даёт настоящий SQLITE_CANTOPEN. Индексатор
+        // не должен удалять его как повреждённую базу.
+        try FileManager.default.createDirectory(at: database, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try SearchIndexStore(url: database)) {
+            XCTAssertEqual(($0 as? SQLiteError)?.code, SQLITE_CANTOPEN)
+        }
+        let indexer = SearchIndexer(databaseURL: database, protectedDataAvailable: { true })
+        await indexer.update(folders: [IndexableFolder(id: folder.id, url: store.folderURL(folder))])
+        var directory: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: database.path, isDirectory: &directory) && directory.boolValue)
+        try FileManager.default.removeItem(at: database)
+        await indexer.waitUntilIdle()
+        let files = await indexer.indexedFiles()
+        XCTAssertEqual(files, [FileKey(folderID: folder.id, name: name)])
+    }
+
+    func testLockedLaunchReloadsFoldersAndKeepsManualEditsOnUnlock() async throws {
+        // Пустой объект имитирует VaultStore, не прочитавший защищённый vault.json.
+        let lockedVault = VaultStore(rootURL: root)
+        let folder = try makeFolder("Архив")
+        store.importData(Data("Текст".utf8), preferredName: "a.txt", to: folder)
+        let database = root.appendingPathComponent("index.sqlite")
+        let seed = SearchIndexer(databaseURL: database, protectedDataAvailable: { true })
+        await seed.update(folders: [IndexableFolder(id: folder.id, url: store.folderURL(folder))])
+        await seed.waitUntilIdle()
+        let documents = await seed.documents(types: DocumentType.allCases, in: [folder.id])
+        let id = try XCTUnwrap(documents.first?.id)
+        await seed.setManualField(documentID: id, key: FieldKey.fullName, value: "Тест", in: [folder.id])
+        await seed.suspend()
+
+        let unlocked = root.appendingPathComponent("unlocked")
+        search = SearchService(
+            store: lockedVault, databaseURL: database, owner: OwnerIdentity(fileURL: nil),
+            protectedDataAvailable: { FileManager.default.fileExists(atPath: unlocked.path) }
+        )
+        await indexAll()
+        let lockedRows = await search.rowCounts()
+        XCTAssertNil(lockedRows)
+        try Data().write(to: unlocked)
+        search.resume()
+        await search.waitUntilIdle()
+        XCTAssertEqual(lockedVault.folders.map(\.id), [folder.id])
+        let fields = await search.fields(for: [id])[id] ?? []
+        XCTAssertTrue(fields.contains { $0.key == FieldKey.fullName && $0.source == .manual })
+    }
+
+    func testResumeUsesLatestFoldersAfterDeferredReconcile() async throws {
+        let visible = try makeFolder("Архив")
+        let hidden = try makeFolder("Другие")
+        let name = try XCTUnwrap(store.importData(Data("Текст".utf8), preferredName: "a.txt", to: visible))
+        store.importData(Data("Текст".utf8), preferredName: "b.txt", to: hidden)
+        let database = root.appendingPathComponent("index.sqlite")
+        let indexer = SearchIndexer(databaseURL: database, protectedDataAvailable: { true })
+        await indexer.suspend()
+        await indexer.update(folders: [visible, hidden].map { IndexableFolder(id: $0.id, url: store.folderURL($0)) })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: database.path))
+        await indexer.exclude(folder: hidden.id)
+        await indexer.resume()
+        await indexer.waitUntilIdle()
+        let files = await indexer.indexedFiles()
+        XCTAssertEqual(files, [FileKey(folderID: visible.id, name: name)])
     }
 
     // MARK: - Критерий 1: поиск по тексту

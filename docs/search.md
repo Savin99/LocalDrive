@@ -67,6 +67,14 @@ iPhone 17 Pro на iOS 26.5. Дата — 12.10.2026.
   `SQLITE_OPEN_FILEPROTECTION_COMPLETE` при открытии, плюс исключение из
   резервных копий iOS. Следствие: ручные правки полей живут только в индексе и
   после восстановления на новом iPhone не переносятся.
+- **Открытие при запуске.** Пока [защищённые данные недоступны](https://developer.apple.com/documentation/uikit/uiapplication/isprotecteddataavailable),
+  индексатор не открывает файл. После [разблокировки](https://developer.apple.com/documentation/uikit/uiapplication/protecteddatadidbecomeavailablenotification)
+  сервис заново получает список папок. Пропущенная в фоне сверка выполняется
+  при активации. При временной ошибке открытия во время сверки
+  (`SQLITE_CANTOPEN`, `SQLITE_IOERR`, `SQLITE_BUSY`, `SQLITE_LOCKED`) индексатор
+  делает одну повторную попытку через 500 мс. Эти [коды SQLite](https://www.sqlite.org/rescode.html)
+  не служат поводом для удаления базы. При отказе в `search-index:open_failed`
+  попадает числовой `sqliteCode` без текста ошибки и пути.
 - **`fileId` — это пара «папка + имя файла».** Своих идентификаторов у файлов
   нет, файл однозначно задаётся этой парой.
 - **Морфология — стеммер Snowball, а не лемматизатор.** Леммы `NLTagger` на
